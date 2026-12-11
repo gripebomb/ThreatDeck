@@ -84,6 +84,16 @@ const DEFAULT_ENRICHMENT_LEASE_SECS: i64 = 300;
 /// expired lease before it is transitioned to `failed`.
 const MAX_ENRICHMENT_ATTEMPTS: i64 = 5;
 
+/// Default lease granted to a claimed notification delivery. A delivery stuck
+/// in `sending` past this window can be reclaimed by another worker.
+const DEFAULT_NOTIFICATION_LEASE_SECS: i64 = 120;
+
+/// Exponential retry backoff is capped at 30 minutes.
+const MAX_NOTIFICATION_BACKOFF_SECS: i64 = 1800;
+
+/// First retry delay; doubles per attempt.
+const BASE_NOTIFICATION_BACKOFF_SECS: i64 = 30;
+
 /// Compute a safe chunk size for bulk statements given the number of bound
 /// parameters per row, capped at SQLite's variable limit.
 fn chunk_size_for_columns(columns: usize) -> usize {
@@ -208,6 +218,7 @@ impl Db {
         let first_run = self.is_first_run_database()?;
         self.apply_catalog_updates()?;
         self.apply_enrichment_lease_migration()?;
+        self.apply_notification_deliveries_migration()?;
         self.ensure_builtin_enrichment_providers()?;
         if first_run {
             self.conn.execute_batch(include_str!("seed.sql"))?;
@@ -378,6 +389,43 @@ impl Db {
                 [],
             )?;
         }
+        Ok(())
+    }
+
+    /// Idempotent migration adding the delivery outbox table for notification
+    /// retries. Safe to run on every startup and on databases created before
+    /// the table existed.
+    fn apply_notification_deliveries_migration(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS notification_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                notification_id INTEGER NOT NULL,
+                alert_id INTEGER,
+                trigger_kind TEXT NOT NULL DEFAULT 'alert'
+                    CHECK(trigger_kind IN ('alert','enrichment','test')),
+                status TEXT NOT NULL
+                    CHECK(status IN ('pending','sending','sent','retrying','failed')),
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 5,
+                next_attempt_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                last_attempt_at TIMESTAMP,
+                lease_expires_at TIMESTAMP,
+                delivered_at TIMESTAMP,
+                response_code INTEGER,
+                error_message TEXT,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (notification_id) REFERENCES notifications(id) ON DELETE CASCADE,
+                FOREIGN KEY (alert_id) REFERENCES alerts(id) ON DELETE CASCADE
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_notif_deliveries_alert_channel
+                ON notification_deliveries(alert_id, notification_id)
+                WHERE alert_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_notif_deliveries_poll
+                ON notification_deliveries(status, next_attempt_at);
+            CREATE INDEX IF NOT EXISTS idx_notif_deliveries_notif_created
+                ON notification_deliveries(notification_id, created_at DESC);",
+        )?;
         Ok(())
     }
 
@@ -1339,6 +1387,14 @@ impl Db {
              WHERE julianday(requested_at) < julianday(?1)",
             [&rate_limit_cutoff],
         )?;
+        // Only terminal delivery rows are pruned: pending/retrying/sending
+        // rows are still work in progress and must survive.
+        let notification_deliveries_deleted = tx.execute(
+            "DELETE FROM notification_deliveries
+             WHERE status IN ('sent', 'failed')
+               AND julianday(COALESCE(delivered_at, updated_at, created_at)) < julianday(?1)",
+            [&cutoff_value],
+        )?;
 
         tx.commit()?;
 
@@ -1347,6 +1403,7 @@ impl Db {
             fetch_attempts_deleted,
             enrichment_results_deleted,
             rate_limit_entries_deleted,
+            notification_deliveries_deleted,
         })
     }
 
@@ -3135,6 +3192,435 @@ impl Db {
             min_criticality: Criticality::from(min_crit_str.as_str()),
             created_at: parse_ts(&created).unwrap_or_else(Utc::now),
         })
+    }
+
+    pub fn get_notification(&self, id: i64) -> Result<Option<NotificationConfig>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, channel, config_json, enabled, min_criticality, created_at
+             FROM notifications WHERE id = ?1",
+        )?;
+        stmt.query_row([id], Self::row_to_notification)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Resolve a notification by numeric id first, then by case-insensitive
+    /// name. Used by CLI and UI entry points that accept either form.
+    pub fn get_notification_by_name_or_id(
+        &self,
+        query: &str,
+    ) -> Result<Option<NotificationConfig>> {
+        let trimmed = query.trim();
+        if let Ok(id) = trimmed.parse::<i64>() {
+            if let Some(notification) = self.get_notification(id)? {
+                return Ok(Some(notification));
+            }
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, channel, config_json, enabled, min_criticality, created_at
+             FROM notifications WHERE LOWER(name) = LOWER(?1) ORDER BY id ASC LIMIT 1",
+        )?;
+        stmt.query_row([trimmed], Self::row_to_notification)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    // ── Notification Delivery Outbox ──────────────────────────────────────
+
+    const NOTIFICATION_DELIVERY_SELECT: &'static str = "
+        SELECT d.id, d.notification_id, n.name, n.channel, d.alert_id, a.title,
+               d.trigger_kind, d.status, d.attempt_count, d.max_attempts,
+               d.next_attempt_at, d.last_attempt_at, d.lease_expires_at,
+               d.delivered_at, d.response_code, d.error_message, d.created_at,
+               d.updated_at
+        FROM notification_deliveries d
+        LEFT JOIN notifications n ON n.id = d.notification_id
+        LEFT JOIN alerts a ON a.id = d.alert_id";
+
+    fn row_to_notification_delivery(
+        row: &rusqlite::Row,
+    ) -> rusqlite::Result<NotificationDeliveryRecord> {
+        let channel_str: Option<String> = row.get(3)?;
+        let trigger_str: String = row.get(6)?;
+        let status_str: String = row.get(7)?;
+        let next_attempt: String = row.get(10)?;
+        let last_attempt: Option<String> = row.get(11)?;
+        let lease_expires: Option<String> = row.get(12)?;
+        let delivered: Option<String> = row.get(13)?;
+        let created: String = row.get(16)?;
+        let updated: String = row.get(17)?;
+        Ok(NotificationDeliveryRecord {
+            id: row.get(0)?,
+            notification_id: row.get(1)?,
+            notification_name: row.get(2)?,
+            notification_channel: channel_str.map(|s| NotificationChannel::from(s.as_str())),
+            alert_id: row.get(4)?,
+            alert_title: row.get(5)?,
+            trigger_kind: DeliveryTriggerKind::from(trigger_str.as_str()),
+            status: DeliveryStatus::from(status_str.as_str()),
+            attempt_count: row.get(8)?,
+            max_attempts: row.get(9)?,
+            next_attempt_at: parse_db_datetime(&next_attempt).unwrap_or_else(Utc::now),
+            last_attempt_at: last_attempt.and_then(|s| parse_db_datetime(&s)),
+            lease_expires_at: lease_expires.and_then(|s| parse_db_datetime(&s)),
+            delivered_at: delivered.and_then(|s| parse_db_datetime(&s)),
+            response_code: row.get(14)?,
+            error_message: row.get(15)?,
+            created_at: parse_db_datetime(&created).unwrap_or_else(Utc::now),
+            updated_at: parse_db_datetime(&updated).unwrap_or_else(Utc::now),
+        })
+    }
+
+    /// Enqueue a delivery row. Alert-triggered rows are deduplicated on
+    /// `(alert_id, notification_id)` via the partial unique index, so a second
+    /// enqueue returns `Ok(None)`. Non-alert rows (test/enrichment) always
+    /// insert.
+    pub fn enqueue_notification_delivery(
+        &self,
+        notification_id: i64,
+        alert_id: Option<i64>,
+        trigger_kind: DeliveryTriggerKind,
+    ) -> Result<Option<i64>> {
+        let now = Utc::now().to_rfc3339();
+        match alert_id {
+            Some(alert_id) => {
+                let inserted = self.conn.execute(
+                    "INSERT OR IGNORE INTO notification_deliveries
+                        (notification_id, alert_id, trigger_kind, status, attempt_count,
+                         max_attempts, next_attempt_at, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'pending', 0, 5, ?4, ?4, ?4)",
+                    params![notification_id, alert_id, trigger_kind.as_str(), now],
+                )?;
+                if inserted == 0 {
+                    Ok(None)
+                } else {
+                    Ok(Some(self.conn.last_insert_rowid()))
+                }
+            }
+            None => {
+                self.conn.execute(
+                    "INSERT INTO notification_deliveries
+                        (notification_id, alert_id, trigger_kind, status, attempt_count,
+                         max_attempts, next_attempt_at, created_at, updated_at)
+                     VALUES (?1, NULL, ?2, 'pending', 0, 5, ?3, ?3, ?3)",
+                    params![notification_id, trigger_kind.as_str(), now],
+                )?;
+                Ok(Some(self.conn.last_insert_rowid()))
+            }
+        }
+    }
+
+    pub fn claim_next_notification_deliveries(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<NotificationDeliveryRecord>> {
+        self.claim_next_notification_deliveries_with_lease(
+            limit,
+            chrono::Duration::seconds(DEFAULT_NOTIFICATION_LEASE_SECS),
+        )
+    }
+
+    /// Atomically claim up to `limit` eligible deliveries, transitioning each
+    /// to `sending` and granting `lease_duration`. Mirrors the enrichment claim
+    /// barrier: a `BEGIN IMMEDIATE` transaction plus a per-row conditional
+    /// `UPDATE` that re-checks eligibility, so concurrent workers cannot both
+    /// claim the same row.
+    pub fn claim_next_notification_deliveries_with_lease(
+        &self,
+        limit: usize,
+        lease_duration: chrono::Duration,
+    ) -> Result<Vec<NotificationDeliveryRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let lease_expires_at = (now_dt + lease_duration).to_rfc3339();
+
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .with_context(|| "starting notification delivery claim transaction")?;
+
+        // Expired `sending` leases that already exhausted their attempts are
+        // terminal; everything else can be reclaimed below.
+        tx.execute(
+            "UPDATE notification_deliveries
+             SET status = 'failed',
+                 error_message = 'delivery lease expired after max attempts',
+                 lease_expires_at = NULL,
+                 updated_at = ?1
+             WHERE status = 'sending'
+               AND (lease_expires_at IS NULL OR julianday(lease_expires_at) <= julianday(?1))
+               AND attempt_count >= max_attempts",
+            [&now],
+        )?;
+
+        let candidates: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT d.id
+                 FROM notification_deliveries d
+                 JOIN notifications n ON n.id = d.notification_id
+                 WHERE n.enabled = 1
+                   AND (
+                       (d.status IN ('pending', 'retrying')
+                        AND julianday(d.next_attempt_at) <= julianday(?1))
+                       OR
+                       (d.status = 'sending'
+                        AND (d.lease_expires_at IS NULL
+                             OR julianday(d.lease_expires_at) <= julianday(?1))
+                        AND d.attempt_count < d.max_attempts)
+                   )
+                 ORDER BY julianday(d.next_attempt_at) ASC, d.id ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![now, limit as i64], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let mut claimed_ids = Vec::with_capacity(candidates.len());
+        for id in candidates {
+            let changed = tx.execute(
+                "UPDATE notification_deliveries
+                 SET status = 'sending',
+                     attempt_count = attempt_count + 1,
+                     last_attempt_at = ?1,
+                     lease_expires_at = ?2,
+                     updated_at = ?1
+                 WHERE id = ?3
+                   AND (
+                       (status IN ('pending', 'retrying')
+                        AND julianday(next_attempt_at) <= julianday(?1))
+                       OR
+                       (status = 'sending'
+                        AND (lease_expires_at IS NULL
+                             OR julianday(lease_expires_at) <= julianday(?1))
+                        AND attempt_count < max_attempts)
+                   )",
+                params![now, lease_expires_at, id],
+            )?;
+            if changed == 1 {
+                claimed_ids.push(id);
+            }
+        }
+
+        let mut claimed = Vec::with_capacity(claimed_ids.len());
+        {
+            let mut stmt = tx.prepare(&format!(
+                "{} WHERE d.id = ?1",
+                Self::NOTIFICATION_DELIVERY_SELECT
+            ))?;
+            for id in claimed_ids {
+                if let Some(record) = stmt
+                    .query_row([id], Self::row_to_notification_delivery)
+                    .optional()?
+                {
+                    claimed.push(record);
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    pub fn mark_notification_delivery_sent(
+        &self,
+        id: i64,
+        response_code: Option<i64>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE notification_deliveries
+             SET status = 'sent',
+                 response_code = ?1,
+                 error_message = NULL,
+                 delivered_at = ?2,
+                 lease_expires_at = NULL,
+                 updated_at = ?2
+             WHERE id = ?3",
+            params![response_code, now, id],
+        )?;
+        Ok(())
+    }
+
+    /// Record a failed attempt. Retryable failures below `max_attempts` get an
+    /// exponential backoff (30s, 60s, 120s, ... capped at 30 minutes) and move
+    /// to `retrying`; everything else becomes terminal `failed`.
+    pub fn mark_notification_delivery_failed(
+        &self,
+        id: i64,
+        response_code: Option<i64>,
+        error_message: &str,
+        retryable: bool,
+    ) -> Result<DeliveryStatus> {
+        let error_message = redact_diagnostic_text(error_message);
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let (attempt_count, max_attempts): (i64, i64) = self.conn.query_row(
+            "SELECT attempt_count, max_attempts FROM notification_deliveries WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        if retryable && attempt_count < max_attempts {
+            let shift = attempt_count.saturating_sub(1).min(10) as u32;
+            let backoff =
+                (BASE_NOTIFICATION_BACKOFF_SECS << shift).min(MAX_NOTIFICATION_BACKOFF_SECS);
+            let next_attempt_at = (now_dt + Duration::seconds(backoff)).to_rfc3339();
+            self.conn.execute(
+                "UPDATE notification_deliveries
+                 SET status = 'retrying',
+                     next_attempt_at = ?1,
+                     response_code = ?2,
+                     error_message = ?3,
+                     lease_expires_at = NULL,
+                     updated_at = ?4
+                 WHERE id = ?5",
+                params![next_attempt_at, response_code, error_message, now, id],
+            )?;
+            Ok(DeliveryStatus::Retrying)
+        } else {
+            self.conn.execute(
+                "UPDATE notification_deliveries
+                 SET status = 'failed',
+                     response_code = ?1,
+                     error_message = ?2,
+                     lease_expires_at = NULL,
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![response_code, error_message, now, id],
+            )?;
+            Ok(DeliveryStatus::Failed)
+        }
+    }
+
+    /// Record the outcome of an explicit test delivery. These rows bypass the
+    /// retry queue (`max_attempts = 1`) and are never deduplicated.
+    pub fn record_test_notification_delivery(
+        &self,
+        notification_id: i64,
+        response_code: Option<i64>,
+        error_message: Option<&str>,
+    ) -> Result<i64> {
+        let now = Utc::now().to_rfc3339();
+        let (status, delivered_at, error_message) = match error_message {
+            None => (DeliveryStatus::Sent, Some(now.clone()), None),
+            Some(message) => (
+                DeliveryStatus::Failed,
+                None,
+                Some(redact_diagnostic_text(message)),
+            ),
+        };
+        self.conn.execute(
+            "INSERT INTO notification_deliveries
+                (notification_id, alert_id, trigger_kind, status, attempt_count,
+                 max_attempts, next_attempt_at, last_attempt_at, delivered_at,
+                 response_code, error_message, created_at, updated_at)
+             VALUES (?1, NULL, 'test', ?2, 1, 1, ?3, ?3, ?4, ?5, ?6, ?3, ?3)",
+            params![
+                notification_id,
+                status.as_str(),
+                now,
+                delivered_at,
+                response_code,
+                error_message
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn list_notification_deliveries(
+        &self,
+        notification_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<NotificationDeliveryRecord>> {
+        let order = " ORDER BY julianday(d.created_at) DESC, d.id DESC LIMIT ?";
+        match notification_id {
+            Some(notification_id) => {
+                let sql = format!(
+                    "{} WHERE d.notification_id = ?1{}2",
+                    Self::NOTIFICATION_DELIVERY_SELECT,
+                    order
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(
+                    params![notification_id, limit as i64],
+                    Self::row_to_notification_delivery,
+                )?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            }
+            None => {
+                let sql = format!("{}{}1", Self::NOTIFICATION_DELIVERY_SELECT, order);
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map([limit as i64], Self::row_to_notification_delivery)?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            }
+        }
+    }
+
+    /// Most recent delivery per notification, keyed by `notification_id`.
+    pub fn get_latest_notification_deliveries(
+        &self,
+    ) -> Result<HashMap<i64, NotificationDeliveryRecord>> {
+        let sql = format!(
+            "{} WHERE d.id IN (
+                 SELECT MAX(id) FROM notification_deliveries GROUP BY notification_id
+             )",
+            Self::NOTIFICATION_DELIVERY_SELECT
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], Self::row_to_notification_delivery)?;
+        let mut latest = HashMap::new();
+        for record in rows {
+            let record = record?;
+            latest.insert(record.notification_id, record);
+        }
+        Ok(latest)
+    }
+
+    /// Reset `failed`/`retrying` alert deliveries back to `pending` for another
+    /// round of attempts. Returns the number of rows reset.
+    ///
+    /// Manual test deliveries (`trigger_kind = 'test'`, `alert_id IS NULL`)
+    /// are deliberately excluded: they have no alert to deliver and would fail
+    /// again immediately.
+    pub fn retry_failed_notification_deliveries(
+        &self,
+        notification_id: Option<i64>,
+    ) -> Result<usize> {
+        let now = Utc::now().to_rfc3339();
+        let changed = match notification_id {
+            Some(notification_id) => self.conn.execute(
+                "UPDATE notification_deliveries
+                 SET status = 'pending',
+                     next_attempt_at = ?1,
+                     attempt_count = 0,
+                     lease_expires_at = NULL,
+                     error_message = NULL,
+                     updated_at = ?1
+                 WHERE status IN ('failed', 'retrying')
+                   AND trigger_kind != 'test'
+                   AND alert_id IS NOT NULL
+                   AND notification_id = ?2",
+                params![now, notification_id],
+            )?,
+            None => self.conn.execute(
+                "UPDATE notification_deliveries
+                 SET status = 'pending',
+                     next_attempt_at = ?1,
+                     attempt_count = 0,
+                     lease_expires_at = NULL,
+                     error_message = NULL,
+                     updated_at = ?1
+                 WHERE status IN ('failed', 'retrying')
+                   AND trigger_kind != 'test'
+                   AND alert_id IS NOT NULL",
+                [&now],
+            )?,
+        };
+        Ok(changed)
     }
 
     // ── Health Logs ───────────────────────────────────────────────────────
@@ -5150,6 +5636,7 @@ mod tests {
                 fetch_attempts_deleted: 1,
                 enrichment_results_deleted: 2,
                 rate_limit_entries_deleted: 1,
+                notification_deliveries_deleted: 0,
             }
         );
 
@@ -5642,6 +6129,513 @@ mod tests {
             .has_fresh_enrichment_result(indicator_id, provider_id)
             .unwrap());
     }
+
+    // ── Notification Delivery Outbox ──────────────────────────────────────
+
+    fn create_test_notification(db: &Db, name: &str, enabled: bool) -> i64 {
+        db.create_notification(&NotificationCreate {
+            name: name.into(),
+            channel: NotificationChannel::Webhook,
+            config_json: "{}".into(),
+            enabled,
+            min_criticality: Criticality::Low,
+        })
+        .unwrap()
+    }
+
+    fn create_test_alert(db: &Db, hash: &str) -> i64 {
+        let feed_id = db
+            .create_feed(&FeedCreate {
+                name: format!("Delivery feed {hash}"),
+                url: format!("https://delivery-{hash}.example.test/feed.xml"),
+                feed_type: FeedType::Rss,
+                enabled: true,
+                interval_secs: 300,
+                ..FeedCreate::default()
+            })
+            .unwrap();
+        let keyword_id = db
+            .create_keyword(&KeywordCreate {
+                pattern: format!("delivery-{hash}"),
+                enabled: true,
+                ..KeywordCreate::default()
+            })
+            .unwrap();
+        db.create_alert(&AlertCreate {
+            feed_id,
+            keyword_id,
+            title: Some(format!("Delivery alert {hash}")),
+            content_snippet: "delivery snippet".into(),
+            criticality: Criticality::High,
+            content_hash: hash.into(),
+            metadata_json: None,
+        })
+        .unwrap()
+    }
+
+    fn delivery_status(db: &Db, id: i64) -> String {
+        db.conn
+            .query_row(
+                "SELECT status FROM notification_deliveries WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn notification_deliveries_schema_and_lookup() {
+        let db = Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+
+        let ops = create_test_notification(&db, "Ops Alerts", true);
+        let other = create_test_notification(&db, "Other", true);
+        let alert_id = create_test_alert(&db, "lookup");
+
+        let indexes: Vec<String> = db
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'notification_deliveries'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        for expected in [
+            "idx_notif_deliveries_alert_channel",
+            "idx_notif_deliveries_poll",
+            "idx_notif_deliveries_notif_created",
+        ] {
+            assert!(
+                indexes.iter().any(|name| name == expected),
+                "{expected} missing"
+            );
+        }
+
+        assert_eq!(
+            db.get_notification(ops).unwrap().unwrap().name,
+            "Ops Alerts"
+        );
+        assert!(db.get_notification(other + 100).unwrap().is_none());
+        assert_eq!(
+            db.get_notification_by_name_or_id("  ops alerts ")
+                .unwrap()
+                .unwrap()
+                .id,
+            ops
+        );
+        assert_eq!(
+            db.get_notification_by_name_or_id(&ops.to_string())
+                .unwrap()
+                .unwrap()
+                .name,
+            "Ops Alerts"
+        );
+        assert!(db
+            .get_notification_by_name_or_id("does not exist")
+            .unwrap()
+            .is_none());
+
+        let delivery_id = db
+            .enqueue_notification_delivery(ops, Some(alert_id), DeliveryTriggerKind::Alert)
+            .unwrap()
+            .unwrap();
+        let listed = db.list_notification_deliveries(Some(ops), 10).unwrap();
+        assert_eq!(listed.len(), 1);
+        let record = &listed[0];
+        assert_eq!(record.id, delivery_id);
+        assert_eq!(record.notification_name.as_deref(), Some("Ops Alerts"));
+        assert_eq!(
+            record.notification_channel,
+            Some(NotificationChannel::Webhook)
+        );
+        assert_eq!(record.alert_title.as_deref(), Some("Delivery alert lookup"));
+        assert_eq!(record.status, DeliveryStatus::Pending);
+        assert_eq!(record.trigger_kind, DeliveryTriggerKind::Alert);
+        assert!(db
+            .get_latest_notification_deliveries()
+            .unwrap()
+            .contains_key(&ops));
+    }
+
+    #[test]
+    fn enqueue_notification_delivery_deduplicates_alert_rows_only() {
+        let db = Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+        let notif = create_test_notification(&db, "Dedup", true);
+        let alert_id = create_test_alert(&db, "dedup");
+
+        let first = db
+            .enqueue_notification_delivery(notif, Some(alert_id), DeliveryTriggerKind::Alert)
+            .unwrap();
+        assert!(first.is_some());
+        let duplicate = db
+            .enqueue_notification_delivery(notif, Some(alert_id), DeliveryTriggerKind::Alert)
+            .unwrap();
+        assert_eq!(duplicate, None);
+
+        let test_one = db
+            .enqueue_notification_delivery(notif, None, DeliveryTriggerKind::Test)
+            .unwrap();
+        let test_two = db
+            .enqueue_notification_delivery(notif, None, DeliveryTriggerKind::Test)
+            .unwrap();
+        assert!(test_one.is_some() && test_two.is_some());
+        assert_ne!(test_one, test_two);
+
+        let count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM notification_deliveries WHERE notification_id = ?1",
+                [notif],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn concurrent_claim_claims_delivery_once() {
+        let path = temp_db_path("notification-claim-race");
+        remove_db_files(&path);
+        {
+            let db = Db::open(&path).unwrap();
+            db.init_schema().unwrap();
+            let notif = create_test_notification(&db, "Race", true);
+            db.enqueue_notification_delivery(notif, None, DeliveryTriggerKind::Alert)
+                .unwrap()
+                .unwrap();
+        }
+
+        let barrier = Arc::new(Barrier::new(2));
+        let spawn = |barrier: Arc<Barrier>| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let db = Db::open(&path).unwrap();
+                barrier.wait();
+                db.claim_next_notification_deliveries(1).unwrap().len()
+            })
+        };
+
+        let first = spawn(barrier.clone());
+        let second = spawn(barrier);
+        let claimed = first.join().unwrap() + second.join().unwrap();
+        assert_eq!(claimed, 1);
+
+        remove_db_files(&path);
+    }
+
+    #[test]
+    fn notification_lease_expiry_recovers_until_attempts_exhausted() {
+        let db = Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+        let notif = create_test_notification(&db, "Lease", true);
+        let id = db
+            .enqueue_notification_delivery(notif, None, DeliveryTriggerKind::Alert)
+            .unwrap()
+            .unwrap();
+
+        let first = db
+            .claim_next_notification_deliveries_with_lease(1, Duration::seconds(-10))
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].attempt_count, 1);
+        assert_eq!(first[0].status, DeliveryStatus::Sending);
+
+        let recovered = db
+            .claim_next_notification_deliveries_with_lease(1, Duration::seconds(60))
+            .unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].id, id);
+        assert_eq!(recovered[0].attempt_count, 2);
+
+        // Force the next expired lease past the attempt ceiling: it must turn
+        // terminal instead of being handed out again.
+        db.conn
+            .execute(
+                "UPDATE notification_deliveries
+                 SET attempt_count = max_attempts,
+                     lease_expires_at = '2000-01-01T00:00:00+00:00'
+                 WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        let exhausted = db
+            .claim_next_notification_deliveries_with_lease(1, Duration::seconds(60))
+            .unwrap();
+        assert!(exhausted.is_empty());
+        assert_eq!(delivery_status(&db, id), "failed");
+        let error: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT error_message FROM notification_deliveries WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            error.as_deref(),
+            Some("delivery lease expired after max attempts")
+        );
+    }
+
+    #[test]
+    fn notification_failure_backoff_is_exponential_and_capped() {
+        let db = Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+        let notif = create_test_notification(&db, "Backoff", true);
+        let id = db
+            .enqueue_notification_delivery(notif, None, DeliveryTriggerKind::Alert)
+            .unwrap()
+            .unwrap();
+
+        // Raise the ceiling so growth past the default five attempts can be
+        // exercised: 30, 60, 120, 240, 480, 960, then capped at 1800.
+        db.conn
+            .execute(
+                "UPDATE notification_deliveries SET max_attempts = 10 WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+
+        for (attempt, expected_secs) in [
+            (1_i64, 30_i64),
+            (2, 60),
+            (3, 120),
+            (4, 240),
+            (5, 480),
+            (6, 960),
+            (7, 1800),
+            (8, 1800),
+        ] {
+            db.conn
+                .execute(
+                    "UPDATE notification_deliveries SET attempt_count = ?1 WHERE id = ?2",
+                    params![attempt, id],
+                )
+                .unwrap();
+            let status = db
+                .mark_notification_delivery_failed(
+                    id,
+                    Some(503),
+                    "request to https://user:hunter2@example.test/hook failed",
+                    true,
+                )
+                .unwrap();
+            assert_eq!(status, DeliveryStatus::Retrying);
+            assert_eq!(delivery_status(&db, id), "retrying");
+
+            let (next, error): (String, Option<String>) = db
+                .conn
+                .query_row(
+                    "SELECT next_attempt_at, error_message FROM notification_deliveries WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let delta = parse_db_datetime(&next)
+                .unwrap()
+                .signed_duration_since(Utc::now())
+                .num_seconds();
+            assert!(
+                (expected_secs - 5..=expected_secs + 5).contains(&delta),
+                "attempt {attempt}: expected ~{expected_secs}s backoff, got {delta}s"
+            );
+            assert!(
+                !error.unwrap_or_default().contains("hunter2"),
+                "credentials must be redacted"
+            );
+        }
+
+        // Attempt ceiling reached: retryable failure becomes terminal.
+        db.conn
+            .execute(
+                "UPDATE notification_deliveries
+                 SET attempt_count = 5, max_attempts = 5
+                 WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        let status = db
+            .mark_notification_delivery_failed(id, Some(500), "still failing", true)
+            .unwrap();
+        assert_eq!(status, DeliveryStatus::Failed);
+        assert_eq!(delivery_status(&db, id), "failed");
+
+        // Non-retryable failure is terminal regardless of attempts.
+        let second = db
+            .enqueue_notification_delivery(notif, None, DeliveryTriggerKind::Alert)
+            .unwrap()
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE notification_deliveries SET attempt_count = 1 WHERE id = ?1",
+                [second],
+            )
+            .unwrap();
+        let status = db
+            .mark_notification_delivery_failed(second, Some(400), "bad request", false)
+            .unwrap();
+        assert_eq!(status, DeliveryStatus::Failed);
+    }
+
+    #[test]
+    fn test_delivery_records_success_and_redacted_failure() {
+        let db = Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+        let notif = create_test_notification(&db, "Test delivery", true);
+
+        let sent = db
+            .record_test_notification_delivery(notif, Some(200), None)
+            .unwrap();
+        let record = db.list_notification_deliveries(Some(notif), 10).unwrap();
+        assert_eq!(record[0].id, sent);
+        assert_eq!(record[0].trigger_kind, DeliveryTriggerKind::Test);
+        assert_eq!(record[0].status, DeliveryStatus::Sent);
+        assert_eq!(record[0].attempt_count, 1);
+        assert_eq!(record[0].max_attempts, 1);
+        assert!(record[0].delivered_at.is_some());
+
+        let failed = db
+            .record_test_notification_delivery(
+                notif,
+                Some(401),
+                Some("auth failed for https://user:hunter2@example.test/hook"),
+            )
+            .unwrap();
+        let record = db.list_notification_deliveries(Some(notif), 10).unwrap();
+        let failed_record = record.iter().find(|row| row.id == failed).unwrap();
+        assert_eq!(failed_record.status, DeliveryStatus::Failed);
+        assert!(failed_record.delivered_at.is_none());
+        assert!(!failed_record
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("hunter2"));
+    }
+
+    #[test]
+    fn retry_failed_notification_deliveries_resets_attempts() {
+        let db = Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+        let notif = create_test_notification(&db, "Retry", true);
+        let other = create_test_notification(&db, "Retry other", true);
+        let notif_alert_a = create_test_alert(&db, "retry-a");
+        let notif_alert_b = create_test_alert(&db, "retry-b");
+        let notif_alert_c = create_test_alert(&db, "retry-c");
+        let other_alert = create_test_alert(&db, "retry-other");
+
+        for (notification, alert, status) in [
+            (notif, notif_alert_a, "failed"),
+            (notif, notif_alert_b, "retrying"),
+            (notif, notif_alert_c, "sent"),
+            (other, other_alert, "failed"),
+        ] {
+            db.conn
+                .execute(
+                    "INSERT INTO notification_deliveries
+                        (notification_id, alert_id, trigger_kind, status, attempt_count,
+                         max_attempts, next_attempt_at, error_message, lease_expires_at,
+                         created_at, updated_at)
+                     VALUES (?1, ?2, 'alert', ?3, 4, 5, '2000-01-01T00:00:00+00:00',
+                             'boom', '2000-01-01T00:00:00+00:00',
+                             '2000-01-01T00:00:00+00:00', '2000-01-01T00:00:00+00:00')",
+                    params![notification, alert, status],
+                )
+                .unwrap();
+        }
+
+        // Failed manual test rows (`trigger_kind = 'test'`, no alert) must not
+        // be reset by either retry entry point: they can never deliver.
+        let test_row = db
+            .record_test_notification_delivery(notif, Some(500), Some("boom"))
+            .unwrap();
+        assert_eq!(delivery_status(&db, test_row), "failed");
+
+        assert_eq!(
+            db.retry_failed_notification_deliveries(Some(notif))
+                .unwrap(),
+            2
+        );
+        let reset: Vec<(String, i64, Option<String>, Option<String>)> = db
+            .conn
+            .prepare(
+                "SELECT status, attempt_count, error_message, lease_expires_at
+                 FROM notification_deliveries
+                 WHERE notification_id = ?1 AND trigger_kind = 'alert'
+                 ORDER BY id",
+            )
+            .unwrap()
+            .query_map([notif], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(reset[0], ("pending".to_string(), 0, None, None));
+        assert_eq!(reset[1], ("pending".to_string(), 0, None, None));
+        assert_eq!(reset[2].0, "sent");
+        assert_eq!(delivery_status(&db, test_row), "failed");
+
+        assert_eq!(db.retry_failed_notification_deliveries(None).unwrap(), 1);
+        assert_eq!(
+            db.conn
+                .query_row(
+                    "SELECT status FROM notification_deliveries WHERE notification_id = ?1",
+                    [other],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            "pending"
+        );
+        assert_eq!(
+            delivery_status(&db, test_row),
+            "failed",
+            "manual test deliveries are never retried"
+        );
+    }
+
+    #[test]
+    fn prune_old_ingestion_data_prunes_only_terminal_deliveries() {
+        let db = Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+        let notif = create_test_notification(&db, "Prune", true);
+
+        let old = "2020-01-01T00:00:00+00:00";
+        let recent = Utc::now().to_rfc3339();
+        let rows = [
+            ("sent", old, Some(old)),
+            ("failed", old, None),
+            ("sent", recent.as_str(), Some(recent.as_str())),
+            ("pending", old, None),
+            ("retrying", old, None),
+            ("sending", old, None),
+        ];
+        for (status, updated_at, delivered_at) in rows {
+            db.conn
+                .execute(
+                    "INSERT INTO notification_deliveries
+                        (notification_id, trigger_kind, status, attempt_count, max_attempts,
+                         next_attempt_at, delivered_at, created_at, updated_at)
+                     VALUES (?1, 'alert', ?2, 1, 5, ?3, ?4, ?3, ?3)",
+                    params![notif, status, updated_at, delivered_at],
+                )
+                .unwrap();
+        }
+
+        let cutoff = Utc::now() - Duration::days(1);
+        let summary = db.prune_old_ingestion_data(cutoff).unwrap();
+        assert_eq!(summary.notification_deliveries_deleted, 2);
+
+        let remaining: Vec<String> = db
+            .conn
+            .prepare("SELECT status FROM notification_deliveries ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(remaining, vec!["sent", "pending", "retrying", "sending"]);
+    }
 }
 
 // ── FeedStatus FromStr ─────────────────────────────────────────────────────
@@ -5967,6 +6961,7 @@ pub struct IngestionPruneSummary {
     pub fetch_attempts_deleted: usize,
     pub enrichment_results_deleted: usize,
     pub rate_limit_entries_deleted: usize,
+    pub notification_deliveries_deleted: usize,
 }
 
 impl Db {

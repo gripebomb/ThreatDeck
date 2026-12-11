@@ -7,6 +7,7 @@ pub struct CommandContext {
     pub has_selected_feed: bool,
     pub has_selected_alert: bool,
     pub has_selected_keyword: bool,
+    pub has_selected_notification: bool,
     pub discord_configured: bool,
     pub webhook_configured: bool,
     pub email_configured: bool,
@@ -19,6 +20,7 @@ impl Default for CommandContext {
             has_selected_feed: false,
             has_selected_alert: false,
             has_selected_keyword: false,
+            has_selected_notification: false,
             discord_configured: false,
             webhook_configured: false,
             email_configured: false,
@@ -580,6 +582,36 @@ pub static ALL_COMMANDS: &[Command] = &[
         availability: CommandAvailability::Always,
         action: CommandAction::Navigate(Screen::Settings),
     },
+    Command {
+        id: CommandId::NotifyTestSelected,
+        canonical: "notify test selected",
+        title: "Test Selected Notification",
+        description: "Send a test notification through the selected channel.",
+        group: CommandGroup::Notification,
+        aliases: &[
+            "test selected notification",
+            "test notification",
+            "notify test",
+        ],
+        keywords: &["notify", "test", "selected", "channel", "delivery"],
+        availability: CommandAvailability::WhenNotificationSelected,
+        action: CommandAction::Dispatch(AppAction::NotifyTestSelected),
+    },
+    Command {
+        id: CommandId::NotifyProcessPending,
+        canonical: "notify process pending",
+        title: "Process Pending Notifications",
+        description: "Deliver pending notification queue entries now.",
+        group: CommandGroup::Notification,
+        aliases: &[
+            "process notifications",
+            "flush notifications",
+            "deliver pending",
+        ],
+        keywords: &["notify", "process", "pending", "queue", "deliver", "flush"],
+        availability: CommandAvailability::Always,
+        action: CommandAction::Dispatch(AppAction::NotifyProcessPending),
+    },
 ];
 
 pub fn available_commands(ctx: &CommandContext) -> Vec<&'static Command> {
@@ -595,6 +627,7 @@ pub(crate) fn is_available(cmd: &Command, ctx: &CommandContext) -> bool {
         CommandAvailability::WhenFeedSelected => ctx.has_selected_feed,
         CommandAvailability::WhenAlertSelected => ctx.has_selected_alert,
         CommandAvailability::WhenKeywordSelected => ctx.has_selected_keyword,
+        CommandAvailability::WhenNotificationSelected => ctx.has_selected_notification,
         CommandAvailability::WhenNotificationRouteConfigured(kind) => match kind {
             NotificationRouteKind::Discord => ctx.discord_configured,
             NotificationRouteKind::Webhook => ctx.webhook_configured,

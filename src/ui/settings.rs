@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     layout::{Constraint, Direction, Layout},
     style::{Modifier, Style},
-    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Tabs},
+    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs},
     Frame,
 };
 
@@ -64,6 +64,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         "-- INSERT -- Type to enter text | [Enter] Save | [Esc] Stop typing".to_string()
     } else if matches!(app.settings_tab, SettingsTab::Enrichment) {
         "-- NORMAL -- [1-9,0] Nav  [Tab] Tabs  [Space/e] Toggle  [t] Test provider  [r] Refresh  [?] Help  [q] Quit".to_string()
+    } else if matches!(app.settings_tab, SettingsTab::Notifications) {
+        "-- NORMAL -- [1-9,0] Nav  [Tab] Tabs  [j/k] Select  [Space] Toggle  [a/n] Add  [e] Edit  [d] Delete  [t] Test  [R] Retry  [l] Log scope  [r] Refresh  [?] Help  [q] Quit".to_string()
     } else {
         "-- NORMAL -- [1-9,0] Nav  [Tab] Tabs  [Left/Right] Theme  [c] Certs  [f] Auto-fetch  [i/j/e/o] Toggles  [s] Save  [?] Help  [q] Quit".to_string()
     };
@@ -195,7 +197,24 @@ fn draw_general(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
 }
 
 fn draw_notifications(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
-    let header = Row::new(vec!["Name", "Channel", "Min Crit", "Enabled"]).style(
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(area);
+
+    draw_notification_channels(f, app, chunks[0]);
+    draw_notification_deliveries(f, app, chunks[1]);
+}
+
+fn draw_notification_channels(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
+    let header = Row::new(vec![
+        "Name",
+        "Channel",
+        "Min Crit",
+        "Last Delivery",
+        "Enabled",
+    ])
+    .style(
         Style::default()
             .add_modifier(Modifier::BOLD)
             .fg(app.theme.primary),
@@ -205,13 +224,15 @@ fn draw_notifications(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect)
         .settings_notifications
         .iter()
         .map(|n| {
-            let style = Style::default().fg(app.theme.fg);
+            let (last_delivery, last_delivery_style) =
+                last_delivery_label(app.settings_notif_latest_deliveries.get(&n.id), app.theme);
             Row::new(vec![
                 Cell::from(n.name.as_str()),
                 Cell::from(format!("{:?}", n.channel)),
                 Cell::from(format!("{:?}", n.min_criticality)).style(Style::default().fg(
                     crate::theme::criticality_color(app.theme, n.min_criticality),
                 )),
+                Cell::from(last_delivery).style(last_delivery_style),
                 Cell::from(if n.enabled { "✓" } else { "✗" }).style(Style::default().fg(
                     if n.enabled {
                         app.theme.success
@@ -220,9 +241,12 @@ fn draw_notifications(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect)
                     },
                 )),
             ])
-            .style(style)
+            .style(Style::default().fg(app.theme.fg))
         })
         .collect();
+
+    let mut table_state = TableState::default();
+    table_state.select(Some(app.settings_notif_selected));
 
     let table = Table::new(
         rows,
@@ -230,12 +254,142 @@ fn draw_notifications(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect)
             Constraint::Min(20),
             Constraint::Length(12),
             Constraint::Length(10),
+            Constraint::Length(18),
             Constraint::Length(8),
         ],
     )
     .header(header)
     .block(
         Block::default()
+            .title("Channels")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(app.theme.border)),
+    )
+    .row_highlight_style(selected_style());
+    f.render_stateful_widget(table, area, &mut table_state);
+}
+
+fn last_delivery_label(
+    record: Option<&NotificationDeliveryRecord>,
+    theme: &crate::theme::Theme,
+) -> (String, Style) {
+    let Some(record) = record else {
+        return ("never".to_string(), Style::default().fg(theme.muted));
+    };
+    match record.status {
+        DeliveryStatus::Sent => {
+            let at = record
+                .delivered_at
+                .or(record.last_attempt_at)
+                .unwrap_or(record.updated_at);
+            (
+                format!("sent {}", at.format("%H:%M")),
+                Style::default().fg(theme.success),
+            )
+        }
+        DeliveryStatus::Retrying => (
+            format!("retrying {}/{}", record.attempt_count, record.max_attempts),
+            Style::default().fg(theme.warning),
+        ),
+        DeliveryStatus::Failed => {
+            let label = match record.response_code {
+                Some(code) => format!("failed {code}"),
+                None => "failed".to_string(),
+            };
+            (label, Style::default().fg(theme.error))
+        }
+        DeliveryStatus::Pending => ("pending".to_string(), Style::default().fg(theme.muted)),
+        DeliveryStatus::Sending => ("sending".to_string(), Style::default().fg(theme.muted)),
+    }
+}
+
+fn delivery_status_color(
+    theme: &crate::theme::Theme,
+    status: DeliveryStatus,
+) -> ratatui::style::Color {
+    match status {
+        DeliveryStatus::Sent => theme.success,
+        DeliveryStatus::Retrying => theme.warning,
+        DeliveryStatus::Failed => theme.error,
+        DeliveryStatus::Pending | DeliveryStatus::Sending => theme.muted,
+    }
+}
+
+fn draw_notification_deliveries(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
+    let header = Row::new(vec![
+        "Time",
+        "Trigger",
+        "Alert",
+        "Status",
+        "Attempts",
+        "Code / Error",
+    ])
+    .style(
+        Style::default()
+            .add_modifier(Modifier::BOLD)
+            .fg(app.theme.primary),
+    );
+
+    let rows: Vec<Row> = app
+        .settings_notif_deliveries
+        .iter()
+        .map(|delivery| {
+            let detail = match (delivery.response_code, delivery.error_message.as_deref()) {
+                (Some(code), Some(error)) if !error.trim().is_empty() => format!(
+                    "{code}: {}",
+                    truncate_chars(&crate::feed::diagnostics::redact_diagnostic_text(error), 34)
+                ),
+                (Some(code), _) => code.to_string(),
+                (None, Some(error)) => {
+                    truncate_chars(&crate::feed::diagnostics::redact_diagnostic_text(error), 40)
+                }
+                (None, None) => "-".to_string(),
+            };
+            let alert_label = if let Some(title) = delivery.alert_title.as_deref() {
+                truncate_chars(title, 30)
+            } else if delivery.trigger_kind == DeliveryTriggerKind::Test {
+                "test".to_string()
+            } else if let Some(alert_id) = delivery.alert_id {
+                format!("#{alert_id}")
+            } else {
+                "-".to_string()
+            };
+            Row::new(vec![
+                Cell::from(delivery.created_at.format("%m-%d %H:%M").to_string()),
+                Cell::from(delivery.trigger_kind.as_str()),
+                Cell::from(alert_label),
+                Cell::from(delivery.status.as_str())
+                    .style(Style::default().fg(delivery_status_color(app.theme, delivery.status))),
+                Cell::from(format!(
+                    "{}/{}",
+                    delivery.attempt_count, delivery.max_attempts
+                )),
+                Cell::from(detail),
+            ])
+            .style(Style::default().fg(app.theme.fg))
+        })
+        .collect();
+
+    let title = if app.settings_notif_log_all {
+        "Delivery Log (All) [l: Selected]"
+    } else {
+        "Delivery Log (Selected) [l: All]"
+    };
+    let table = Table::new(
+        rows,
+        vec![
+            Constraint::Length(12),
+            Constraint::Length(10),
+            Constraint::Min(24),
+            Constraint::Length(10),
+            Constraint::Length(9),
+            Constraint::Min(18),
+        ],
+    )
+    .header(header)
+    .block(
+        Block::default()
+            .title(title)
             .borders(Borders::ALL)
             .border_style(Style::default().fg(app.theme.border)),
     );
@@ -516,6 +670,13 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         }
     }
 
+    if matches!(app.settings_tab, SettingsTab::Notifications) {
+        handle_notifications_key(app, key);
+        if !matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            return;
+        }
+    }
+
     match key.code {
         KeyCode::Tab | KeyCode::BackTab => {
             app.settings_tab = match app.settings_tab {
@@ -634,15 +795,117 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             let _ = crate::config::save_app_config(&app.paths.config_file, &app.config);
             app.set_notification("Settings saved".to_string(), NotificationType::Success);
         }
+        _ => {}
+    }
+}
+
+fn handle_notifications_key(app: &mut App, key: KeyEvent) {
+    if let Some(motion) = motion_from_key(key, &mut app.pending_g) {
+        app.settings_notif_selected = move_selection(
+            app.settings_notif_selected,
+            app.settings_notifications.len(),
+            motion,
+        );
+        app.refresh_notification_deliveries();
+        return;
+    }
+
+    match key.code {
         KeyCode::Char('a') | KeyCode::Char('n') => {
-            if matches!(app.settings_tab, SettingsTab::Notifications) {
+            app.settings_notif_form = true;
+            app.settings_notif_form_data = NotificationForm {
+                name: String::new(),
+                channel: NotificationChannel::Email,
+                config_json: crate::notify::default_config_template(NotificationChannel::Email),
+                enabled: true,
+                min_criticality: Criticality::Low,
+            };
+            app.settings_notif_form_edit_id = None;
+            app.form_focus = 0;
+            app.input_mode = InputMode::Normal;
+        }
+        KeyCode::Char('e') => {
+            if let Some(notification) = app
+                .settings_notifications
+                .get(app.settings_notif_selected)
+                .cloned()
+            {
+                app.settings_notif_form_data = NotificationForm {
+                    name: notification.name,
+                    channel: notification.channel,
+                    config_json: notification.config_json,
+                    enabled: notification.enabled,
+                    min_criticality: notification.min_criticality,
+                };
+                app.settings_notif_form_edit_id = Some(notification.id);
                 app.settings_notif_form = true;
-                app.settings_notif_form_data = NotificationForm::default();
-                app.settings_notif_form_edit_id = None;
                 app.form_focus = 0;
                 app.input_mode = InputMode::Normal;
             }
         }
+        KeyCode::Char('d') => {
+            if let Some(notification) = app.settings_notifications.get(app.settings_notif_selected)
+            {
+                app.show_confirm = Some(ConfirmDialog::DeleteNotification {
+                    id: notification.id,
+                    name: notification.name.clone(),
+                });
+            }
+        }
+        KeyCode::Char(' ') => {
+            if let Some(notification) = app
+                .settings_notifications
+                .get(app.settings_notif_selected)
+                .cloned()
+            {
+                let update = crate::db::NotificationUpdate {
+                    enabled: Some(!notification.enabled),
+                    ..crate::db::NotificationUpdate::default()
+                };
+                match app.db.update_notification(notification.id, &update) {
+                    Ok(()) => {
+                        app.refresh_settings();
+                        let state = if notification.enabled {
+                            "disabled"
+                        } else {
+                            "enabled"
+                        };
+                        app.set_notification(
+                            format!("Notification '{}' {}", notification.name, state),
+                            NotificationType::Success,
+                        );
+                    }
+                    Err(_) => app.set_notification(
+                        format!("Unable to update notification '{}'", notification.name),
+                        NotificationType::Error,
+                    ),
+                }
+            }
+        }
+        KeyCode::Char('t') => {
+            if let Some(notification) = app
+                .settings_notifications
+                .get(app.settings_notif_selected)
+                .cloned()
+            {
+                app.spawn_test_notification(notification);
+            }
+        }
+        KeyCode::Char('R') => {
+            let filter_id = if app.settings_notif_log_all {
+                None
+            } else {
+                app.settings_notifications
+                    .get(app.settings_notif_selected)
+                    .map(|notification| notification.id)
+            };
+            app.retry_failed_notifications(filter_id);
+        }
+        KeyCode::Char('l') => {
+            app.settings_notif_log_all = !app.settings_notif_log_all;
+            app.refresh_notification_deliveries();
+        }
+        KeyCode::Char('r') => app.refresh_settings(),
         _ => {}
     }
 }
@@ -836,13 +1099,13 @@ fn handle_notif_form_normal_mode(app: &mut App, key: KeyEvent) {
         }
         // Cycle channel field (index 4) with arrows or Enter
         KeyCode::Left | KeyCode::Right | KeyCode::Enter if app.form_focus == 4 => {
-            cycle_channel(
-                &mut app.settings_notif_form_data.channel,
+            cycle_notif_channel(
+                app,
                 key.code == KeyCode::Right || key.code == KeyCode::Enter,
             );
         }
         KeyCode::Char(' ') if app.form_focus == 4 => {
-            cycle_channel(&mut app.settings_notif_form_data.channel, true);
+            cycle_notif_channel(app, true);
         }
         // Direct character input for text fields
         KeyCode::Char(c) if app.form_focus <= 1 => {
@@ -913,6 +1176,28 @@ fn cycle_criticality(crit: &mut Criticality, forward: bool) {
     *crit = variants[new_idx];
 }
 
+/// Cycles the form channel and swaps in the matching starter template while
+/// the config still looks autogenerated (or is empty) for a new notification.
+fn cycle_notif_channel(app: &mut App, forward: bool) {
+    let follows_template = app.settings_notif_form_edit_id.is_none()
+        && (app.settings_notif_form_data.config_json.trim().is_empty()
+            || [
+                NotificationChannel::Email,
+                NotificationChannel::Webhook,
+                NotificationChannel::Discord,
+            ]
+            .iter()
+            .any(|channel| {
+                crate::notify::default_config_template(*channel)
+                    == app.settings_notif_form_data.config_json
+            }));
+    cycle_channel(&mut app.settings_notif_form_data.channel, forward);
+    if follows_template {
+        app.settings_notif_form_data.config_json =
+            crate::notify::default_config_template(app.settings_notif_form_data.channel);
+    }
+}
+
 fn cycle_channel(channel: &mut NotificationChannel, forward: bool) {
     let variants = [
         NotificationChannel::Email,
@@ -933,8 +1218,30 @@ fn cycle_channel(channel: &mut NotificationChannel, forward: bool) {
 }
 
 fn submit_notif_form(app: &mut App) {
+    let name = app.settings_notif_form_data.name.trim().to_string();
+    if name.is_empty() {
+        app.set_notification(
+            "Notification name is required".to_string(),
+            NotificationType::Error,
+        );
+        return;
+    }
+    if let Err(error) = crate::notify::validate_notification_config(
+        app.settings_notif_form_data.channel,
+        &app.settings_notif_form_data.config_json,
+    ) {
+        app.set_notification(
+            format!(
+                "Invalid notification configuration: {}",
+                crate::feed::diagnostics::redact_diagnostic_text(&error)
+            ),
+            NotificationType::Error,
+        );
+        return;
+    }
+
     let create = crate::db::NotificationCreate {
-        name: app.settings_notif_form_data.name.clone(),
+        name: name.clone(),
         channel: app.settings_notif_form_data.channel,
         config_json: app.settings_notif_form_data.config_json.clone(),
         enabled: app.settings_notif_form_data.enabled,
@@ -942,7 +1249,7 @@ fn submit_notif_form(app: &mut App) {
     };
     let res = if let Some(id) = app.settings_notif_form_edit_id {
         let update = crate::db::NotificationUpdate {
-            name: Some(app.settings_notif_form_data.name.clone()),
+            name: Some(name),
             channel: Some(app.settings_notif_form_data.channel),
             config_json: Some(app.settings_notif_form_data.config_json.clone()),
             enabled: Some(app.settings_notif_form_data.enabled),
@@ -974,9 +1281,11 @@ fn submit_notif_form(app: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::provider_health_message;
-    use crate::db::EnrichmentProviderRecord;
+    use super::*;
+    use crate::db::{Db, EnrichmentProviderRecord, NotificationCreate};
     use chrono::Utc;
+    use crossterm::event::KeyModifiers;
+    use std::path::{Path, PathBuf};
 
     fn provider(provider_type: &str) -> EnrichmentProviderRecord {
         EnrichmentProviderRecord {
@@ -1029,5 +1338,235 @@ mod tests {
         let message = provider_health_message(&provider("unknown"), std::path::Path::new("/tmp"))
             .unwrap_err();
         assert!(message.contains("No local health check"));
+    }
+
+    fn settings_test_db_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "threatdeck-settings-{}-{}.db",
+            name,
+            std::process::id()
+        ))
+    }
+
+    fn cleanup_db(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    fn setup_settings_app(name: &str) -> App {
+        let path = settings_test_db_path(name);
+        cleanup_db(&path);
+        let db = Db::open(&path).expect("open test db");
+        db.init_schema().expect("init test schema");
+        let paths = crate::config::Paths {
+            config_dir: PathBuf::new(),
+            data_dir: PathBuf::new(),
+            config_file: PathBuf::new(),
+            db_file: path,
+        };
+        let mut app = App::new(db, crate::config::AppConfig::default(), paths);
+        app.screen = Screen::Settings;
+        app.settings_tab = SettingsTab::Notifications;
+        app.refresh_settings();
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        handle_key(app, KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn create_webhook_notification(app: &App, name: &str, url: &str) -> i64 {
+        app.db
+            .create_notification(&NotificationCreate {
+                name: name.into(),
+                channel: NotificationChannel::Webhook,
+                config_json: serde_json::json!({"url": url, "headers": {}}).to_string(),
+                enabled: true,
+                min_criticality: Criticality::Low,
+            })
+            .expect("create notification")
+    }
+
+    #[test]
+    fn notification_list_navigates_toggles_and_deletes() {
+        let mut app = setup_settings_app("notif-nav");
+        let first = create_webhook_notification(&app, "First", "http://127.0.0.1:9/hook");
+        let second = create_webhook_notification(&app, "Second", "http://127.0.0.1:9/hook");
+        app.refresh_settings();
+        assert_eq!(app.settings_notif_selected, 0);
+
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.settings_notif_selected, 1);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.settings_notif_selected, 0);
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.settings_notif_selected, 1);
+
+        let was_enabled = app
+            .settings_notifications
+            .iter()
+            .find(|notification| notification.id == second)
+            .expect("second notification")
+            .enabled;
+        press(&mut app, KeyCode::Char(' '));
+        let toggled = app
+            .db
+            .get_notification(second)
+            .expect("get notification")
+            .expect("notification exists");
+        assert_eq!(toggled.enabled, !was_enabled);
+
+        press(&mut app, KeyCode::Char('d'));
+        match app.show_confirm.clone() {
+            Some(ConfirmDialog::DeleteNotification { id, name }) => {
+                assert_eq!(id, second);
+                assert_eq!(name, "Second");
+            }
+            other => panic!("unexpected confirm dialog: {other:?}"),
+        }
+        app.confirm_action();
+        assert!(app
+            .db
+            .get_notification(second)
+            .expect("get deleted notification")
+            .is_none());
+        assert!(app
+            .db
+            .get_notification(first)
+            .expect("get kept notification")
+            .is_some());
+
+        cleanup_db(&app.paths.db_file);
+    }
+
+    #[test]
+    fn add_notification_form_autofills_template_and_keeps_custom_json() {
+        let mut app = setup_settings_app("notif-form-template");
+        press(&mut app, KeyCode::Char('a'));
+
+        assert!(app.settings_notif_form);
+        assert_eq!(
+            app.settings_notif_form_data.channel,
+            NotificationChannel::Email
+        );
+        assert_eq!(
+            app.settings_notif_form_data.config_json,
+            crate::notify::default_config_template(NotificationChannel::Email)
+        );
+        assert!(app.settings_notif_form_data.enabled);
+        assert_eq!(
+            app.settings_notif_form_data.min_criticality,
+            Criticality::Low
+        );
+
+        app.form_focus = 4;
+        press(&mut app, KeyCode::Right);
+        assert_eq!(
+            app.settings_notif_form_data.channel,
+            NotificationChannel::Webhook
+        );
+        assert_eq!(
+            app.settings_notif_form_data.config_json,
+            crate::notify::default_config_template(NotificationChannel::Webhook)
+        );
+
+        let custom = r#"{"url":"http://127.0.0.1:9/custom","headers":{}}"#.to_string();
+        app.settings_notif_form_data.config_json = custom.clone();
+        press(&mut app, KeyCode::Left);
+        assert_eq!(
+            app.settings_notif_form_data.channel,
+            NotificationChannel::Email
+        );
+        assert_eq!(app.settings_notif_form_data.config_json, custom);
+
+        cleanup_db(&app.paths.db_file);
+    }
+
+    #[test]
+    fn notification_form_validation_rejects_invalid_values() {
+        let mut app = setup_settings_app("notif-form-validation");
+        press(&mut app, KeyCode::Char('n'));
+
+        app.settings_notif_form_data.name = "Bad config".into();
+        app.settings_notif_form_data.config_json = "not-json".into();
+        submit_notif_form(&mut app);
+        assert!(
+            app.settings_notif_form,
+            "modal stays open on invalid config"
+        );
+        assert!(app
+            .db
+            .list_notifications()
+            .expect("list notifications")
+            .is_empty());
+        match app.notification.as_ref() {
+            Some((message, NotificationType::Error)) => {
+                assert!(message.contains("Invalid notification configuration"));
+            }
+            other => panic!("expected error toast, got {other:?}"),
+        }
+
+        app.settings_notif_form_data.name = "   ".into();
+        app.settings_notif_form_data.config_json =
+            crate::notify::default_config_template(NotificationChannel::Email);
+        submit_notif_form(&mut app);
+        assert!(app.settings_notif_form, "modal stays open on empty name");
+        assert!(app
+            .db
+            .list_notifications()
+            .expect("list notifications")
+            .is_empty());
+
+        app.settings_notif_form_data.name = "Hook".into();
+        app.settings_notif_form_data.channel = NotificationChannel::Webhook;
+        app.settings_notif_form_data.config_json =
+            r#"{"url":"http://127.0.0.1:9/hook","headers":{}}"#.into();
+        submit_notif_form(&mut app);
+        assert!(!app.settings_notif_form, "valid form closes the modal");
+        let notifications = app.db.list_notifications().expect("list notifications");
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].name, "Hook");
+
+        cleanup_db(&app.paths.db_file);
+    }
+
+    #[test]
+    fn test_key_dispatches_and_records_test_delivery() {
+        let (addr, server) =
+            crate::http::test_support::spawn_one_shot_server(crate::http::test_support::response(
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                r#"{"ok":true}"#,
+            ));
+        let mut app = setup_settings_app("notif-test");
+        let id = create_webhook_notification(&app, "Loopback", &format!("http://{addr}/hook"));
+        app.refresh_settings();
+
+        press(&mut app, KeyCode::Char('t'));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut recorded = false;
+        while std::time::Instant::now() < deadline {
+            app.on_tick();
+            if !app.settings_notif_deliveries.is_empty() {
+                recorded = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        server.join().expect("join webhook server");
+
+        assert!(recorded, "on_tick should load the recorded test delivery");
+        let deliveries = app
+            .db
+            .list_notification_deliveries(Some(id), 10)
+            .expect("list deliveries");
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].trigger_kind, DeliveryTriggerKind::Test);
+        assert_eq!(deliveries[0].status, DeliveryStatus::Sent);
+        assert_eq!(deliveries[0].response_code, Some(200));
+
+        cleanup_db(&app.paths.db_file);
     }
 }

@@ -399,6 +399,102 @@ pub struct NotificationConfig {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DeliveryStatus {
+    #[default]
+    Pending,
+    Sending,
+    Sent,
+    Retrying,
+    Failed,
+}
+
+impl DeliveryStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeliveryStatus::Pending => "pending",
+            DeliveryStatus::Sending => "sending",
+            DeliveryStatus::Sent => "sent",
+            DeliveryStatus::Retrying => "retrying",
+            DeliveryStatus::Failed => "failed",
+        }
+    }
+}
+
+impl std::fmt::Display for DeliveryStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl From<&str> for DeliveryStatus {
+    fn from(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "sending" => DeliveryStatus::Sending,
+            "sent" => DeliveryStatus::Sent,
+            "retrying" => DeliveryStatus::Retrying,
+            "failed" => DeliveryStatus::Failed,
+            _ => DeliveryStatus::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DeliveryTriggerKind {
+    #[default]
+    Alert,
+    Enrichment,
+    Test,
+}
+
+impl DeliveryTriggerKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeliveryTriggerKind::Alert => "alert",
+            DeliveryTriggerKind::Enrichment => "enrichment",
+            DeliveryTriggerKind::Test => "test",
+        }
+    }
+}
+
+impl std::fmt::Display for DeliveryTriggerKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl From<&str> for DeliveryTriggerKind {
+    fn from(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "enrichment" => DeliveryTriggerKind::Enrichment,
+            "test" => DeliveryTriggerKind::Test,
+            _ => DeliveryTriggerKind::Alert,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationDeliveryRecord {
+    pub id: i64,
+    pub notification_id: i64,
+    pub notification_name: Option<String>,
+    pub notification_channel: Option<NotificationChannel>,
+    pub alert_id: Option<i64>,
+    pub alert_title: Option<String>,
+    pub trigger_kind: DeliveryTriggerKind,
+    pub status: DeliveryStatus,
+    pub attempt_count: i64,
+    pub max_attempts: i64,
+    pub next_attempt_at: DateTime<Utc>,
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub delivered_at: Option<DateTime<Utc>>,
+    pub response_code: Option<i64>,
+    pub error_message: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone)]
 pub struct FeedHealthLog {
     pub id: i64,
@@ -512,14 +608,43 @@ pub struct MatchResult {
 
 // ── Notification Structs ──────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SmtpTlsMode {
+    #[default]
+    #[serde(alias = "starttls", alias = "STARTTLS")]
+    StartTls,
+    #[serde(alias = "wrapper", alias = "smtps", alias = "SMTPS")]
+    Wrapper,
+    #[serde(alias = "none", alias = "NONE", alias = "plain")]
+    None,
+}
+
+impl std::fmt::Display for SmtpTlsMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SmtpTlsMode::StartTls => write!(f, "StartTls"),
+            SmtpTlsMode::Wrapper => write!(f, "Wrapper"),
+            SmtpTlsMode::None => write!(f, "None"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmailConfig {
     pub smtp_server: String,
     pub smtp_port: u16,
+    #[serde(default)]
     pub username: String,
+    #[serde(default)]
     pub password: String,
     pub from: String,
     pub to: Vec<String>,
+    #[serde(default)]
+    pub tls_mode: SmtpTlsMode,
+    #[serde(default)]
+    pub password_ref: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -527,19 +652,13 @@ pub struct WebhookConfig {
     pub url: String,
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscordConfig {
     pub webhook_url: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct DiscordEmbed {
-    pub title: String,
-    pub description: String,
-    pub color: u32,
-    pub fields: Vec<(String, String, bool)>,
 }
 
 // ── Stats ───────────────────────────────────────────────────────────────────

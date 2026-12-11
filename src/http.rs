@@ -1,5 +1,6 @@
 use crate::config::TlsTrustStore;
 use anyhow::{Context, Result};
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,6 +43,28 @@ pub fn reject_redirect(response: ureq::Response, context: &str) -> Result<ureq::
         anyhow::bail!("{context}: HTTP redirect ({status}) rejected by redirect policy");
     }
     Ok(response)
+}
+
+/// Reads at most `max_bytes` from `response`, appending `" [truncated]"`
+/// when the body was longer. The read is hard-bounded (`take`) so a large or
+/// stalled body never gets buffered in full.
+pub(crate) fn read_body_limited(response: ureq::Response, max_bytes: usize) -> Result<String> {
+    let limit = max_bytes.saturating_add(1);
+    let mut buffer = Vec::new();
+    response
+        .into_reader()
+        .take(limit as u64)
+        .read_to_end(&mut buffer)
+        .with_context(|| "reading HTTP response body")?;
+    let truncated = buffer.len() > max_bytes;
+    if truncated {
+        buffer.truncate(max_bytes);
+    }
+    let mut body = String::from_utf8_lossy(&buffer).into_owned();
+    if truncated {
+        body.push_str(" [truncated]");
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -169,6 +192,23 @@ mod tests {
     #[test]
     fn default_http_timeout_is_two_minutes() {
         assert_eq!(DEFAULT_HTTP_TIMEOUT, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn read_body_limited_truncates_large_bodies() {
+        let (addr, server) = super::test_support::spawn_one_shot_server(
+            super::test_support::response("200 OK", &[], &"x".repeat(10_000)),
+        );
+        let agent = agent(TlsTrustStore::Bundled).expect("build agent");
+        let response = agent
+            .get(&format!("http://{addr}/large"))
+            .call()
+            .expect("perform request");
+
+        let body = read_body_limited(response, 32).expect("read bounded body");
+
+        server.join().expect("one-shot server thread");
+        assert_eq!(body, format!("{} [truncated]", "x".repeat(32)));
     }
 
     #[test]

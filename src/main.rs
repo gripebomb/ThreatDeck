@@ -157,6 +157,21 @@ struct Cli {
     /// Prune feed items, fetch attempts, and expired enrichment results older than DAYS
     #[arg(long, value_name = "DAYS")]
     prune_ingestion_days: Option<i64>,
+    /// Process pending notification deliveries once and exit
+    #[arg(long)]
+    notify_once: bool,
+    /// Maximum notification deliveries to process with --notify-once
+    #[arg(long, default_value_t = 25)]
+    notify_limit: usize,
+    /// Send a test notification to a configured channel by name or ID and exit
+    #[arg(long, value_name = "NAME_OR_ID")]
+    notify_test: Option<String>,
+    /// Print recent notification delivery logs and exit
+    #[arg(long)]
+    notify_log: bool,
+    /// Maximum notification delivery log rows to print with --notify-log
+    #[arg(long, default_value_t = 50)]
+    notify_log_limit: usize,
     /// Overwrite existing report file
     #[arg(long)]
     report_overwrite: bool,
@@ -186,6 +201,28 @@ fn execute_enrich_once(
 
 fn execute_prune_ingestion(db: &db::Db, days: i64) -> Result<db::IngestionPruneSummary> {
     db.prune_ingestion_older_than_days(days)
+}
+
+fn execute_notify_once(
+    db: &db::Db,
+    limit: usize,
+    app_config: &config::AppConfig,
+) -> Result<notify::DeliveryBatchSummary> {
+    notify::process_pending_deliveries(db, limit, app_config.network.tls_trust_store)
+}
+
+fn execute_notify_test(
+    db: &db::Db,
+    target: &str,
+    app_config: &config::AppConfig,
+) -> Result<notify::TestDeliveryOutcome> {
+    let Some(cfg) = db.get_notification_by_name_or_id(target)? else {
+        anyhow::bail!(
+            "Notification channel '{}' not found.",
+            sanitize_terminal_text(target)
+        );
+    };
+    notify::send_test_notification(db, &cfg, app_config.network.tls_trust_store)
 }
 
 fn main() -> Result<()> {
@@ -231,11 +268,12 @@ fn main() -> Result<()> {
     if let Some(days) = cli.prune_ingestion_days {
         let summary = execute_prune_ingestion(&db, days)?;
         println!(
-            "Pruned {} feed item(s), {} fetch attempt(s), {} enrichment result(s), and {} rate-limit row(s).",
+            "Pruned {} feed item(s), {} fetch attempt(s), {} enrichment result(s), {} rate-limit row(s), and {} notification delivery record(s).",
             summary.feed_items_deleted,
             summary.fetch_attempts_deleted,
             summary.enrichment_results_deleted,
-            summary.rate_limit_entries_deleted
+            summary.rate_limit_entries_deleted,
+            summary.notification_deliveries_deleted
         );
         return Ok(());
     }
@@ -247,6 +285,43 @@ fn main() -> Result<()> {
         }
         let processed = execute_enrich_once(&db, &paths.data_dir, cli.enrich_limit, &app_config)?;
         println!("Processed {processed} enrichment job(s).");
+        return Ok(());
+    }
+
+    if cli.notify_once {
+        let summary = execute_notify_once(&db, cli.notify_limit, &app_config)?;
+        println!(
+            "Processed notification deliveries: {} sent, {} retrying, {} failed.",
+            summary.sent, summary.retrying, summary.failed
+        );
+        return Ok(());
+    }
+
+    if let Some(target) = cli.notify_test.as_deref() {
+        let outcome = execute_notify_test(&db, target, &app_config)?;
+        if outcome.sent {
+            let code_suffix = outcome
+                .response_code
+                .map(|code| format!(" (HTTP {code})"))
+                .unwrap_or_default();
+            println!(
+                "Test notification sent to '{}' ({:?}){}.",
+                sanitize_terminal_text(&outcome.notification_name),
+                outcome.channel,
+                code_suffix
+            );
+            return Ok(());
+        }
+        anyhow::bail!(
+            "Test notification to '{}' failed: {}",
+            sanitize_terminal_text(&outcome.notification_name),
+            sanitize_terminal_text(&outcome.message)
+        );
+    }
+
+    if cli.notify_log {
+        let deliveries = db.list_notification_deliveries(None, cli.notify_log_limit)?;
+        print!("{}", format_notification_deliveries(&deliveries));
         return Ok(());
     }
 
@@ -755,6 +830,69 @@ fn print_enrichment_queue(jobs: &[db::EnrichmentJobWithContext]) {
             sanitize_terminal_text(job.error_message.as_deref().unwrap_or(""))
         );
     }
+}
+
+fn format_notification_deliveries(deliveries: &[types::NotificationDeliveryRecord]) -> String {
+    if deliveries.is_empty() {
+        return "No notification deliveries found.\n".to_string();
+    }
+
+    let mut output = format!(
+        "{:<6} {:<20} {:<24} {:<9} {:<11} {:<28} {:<10} {:<9} {:<6} Error\n",
+        "ID",
+        "Created",
+        "Notification",
+        "Channel",
+        "Trigger",
+        "Alert",
+        "Status",
+        "Attempts",
+        "Code"
+    );
+    for delivery in deliveries {
+        let name = sanitize_terminal_text(
+            delivery
+                .notification_name
+                .as_deref()
+                .unwrap_or("(deleted notification)"),
+        );
+        let channel = delivery
+            .notification_channel
+            .map(|channel| channel.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let alert = match delivery.trigger_kind {
+            types::DeliveryTriggerKind::Test => "test".to_string(),
+            _ => match (delivery.alert_id, delivery.alert_title.as_deref()) {
+                (Some(alert_id), Some(title)) => {
+                    format!("#{alert_id} {}", sanitize_terminal_text(title))
+                }
+                (Some(alert_id), None) => format!("#{alert_id}"),
+                (None, _) => "-".to_string(),
+            },
+        };
+        let error = delivery
+            .error_message
+            .as_deref()
+            .map(sanitize_terminal_text)
+            .unwrap_or_default();
+        output.push_str(&format!(
+            "{:<6} {:<20} {:<24} {:<9} {:<11} {:<28} {:<10} {:<9} {:<6} {}\n",
+            delivery.id,
+            delivery.created_at.format("%Y-%m-%d %H:%M:%S"),
+            truncate_display(&name, 24),
+            channel,
+            delivery.trigger_kind,
+            truncate_display(&alert, 28),
+            delivery.status,
+            format!("{}/{}", delivery.attempt_count, delivery.max_attempts),
+            delivery
+                .response_code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            error
+        ));
+    }
+    output
 }
 
 fn print_enrichment_providers(providers: &[db::EnrichmentProviderRecord]) {
@@ -1312,15 +1450,18 @@ fn run_app(
 #[cfg(test)]
 mod tests {
     use super::{
-        cisa_kev_cache_path, csv_escape, execute_enrich_once, execute_prune_ingestion,
-        format_alert_list, format_extracted_indicators, format_feed_diagnostic_report,
-        format_ioc_detail, format_ioc_export_csv, sanitize_terminal_text, truncate_display,
+        cisa_kev_cache_path, csv_escape, execute_enrich_once, execute_notify_once,
+        execute_notify_test, execute_prune_ingestion, format_alert_list,
+        format_extracted_indicators, format_feed_diagnostic_report, format_ioc_detail,
+        format_ioc_export_csv, format_notification_deliveries, sanitize_terminal_text,
+        truncate_display, Cli,
     };
     use crate::db::{IndicatorDetail, IndicatorOccurrence, IndicatorRecord};
     use crate::feed::diagnostics::{
         FetchAttempt, FetchDiagnostic, FetchFailureKind, FetchFailurePhase,
     };
     use chrono::Utc;
+    use clap::Parser;
     use sentinel_ioc::IndicatorType;
     use sentinel_ioc::{ExtractionField, ExtractionInput};
 
@@ -1744,10 +1885,238 @@ mod tests {
                 fetch_attempts_deleted: 1,
                 enrichment_results_deleted: 0,
                 rate_limit_entries_deleted: 0,
+                notification_deliveries_deleted: 0,
             }
         );
 
         drop(db);
         remove_files(&path);
+    }
+
+    fn notify_test_setup() -> (crate::db::Db, i64) {
+        let db = crate::db::Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+        let feed_id = db
+            .create_feed(&crate::db::FeedCreate {
+                name: "Notify Feed".into(),
+                url: "https://notify.example.test/feed.xml".into(),
+                feed_type: crate::types::FeedType::Rss,
+                enabled: true,
+                interval_secs: 300,
+                ..crate::db::FeedCreate::default()
+            })
+            .unwrap();
+        let keyword_id = db
+            .create_keyword(&crate::db::KeywordCreate {
+                pattern: "CVE".into(),
+                is_regex: false,
+                case_sensitive: false,
+                criticality: crate::types::Criticality::High,
+                enabled: true,
+            })
+            .unwrap();
+        let alert_id = db
+            .create_alert(&crate::db::AlertCreate {
+                feed_id,
+                keyword_id,
+                title: Some("Notify alert".into()),
+                content_snippet: "CVE-2025-0001 is exploited".into(),
+                criticality: crate::types::Criticality::Low,
+                content_hash: "notify-main-hash".into(),
+                metadata_json: None,
+            })
+            .unwrap();
+        (db, alert_id)
+    }
+
+    fn notify_test_webhook(db: &crate::db::Db, name: &str, url: &str) -> i64 {
+        db.create_notification(&crate::db::NotificationCreate {
+            name: name.into(),
+            channel: crate::types::NotificationChannel::Webhook,
+            config_json: serde_json::json!({"url": url, "headers": {}}).to_string(),
+            enabled: true,
+            min_criticality: crate::types::Criticality::Low,
+        })
+        .unwrap()
+    }
+
+    fn sample_notification_delivery(
+        id: i64,
+        trigger_kind: crate::types::DeliveryTriggerKind,
+        status: crate::types::DeliveryStatus,
+    ) -> crate::types::NotificationDeliveryRecord {
+        let now = Utc::now();
+        crate::types::NotificationDeliveryRecord {
+            id,
+            notification_id: 1,
+            notification_name: Some("Ops Hook".into()),
+            notification_channel: Some(crate::types::NotificationChannel::Webhook),
+            alert_id: None,
+            alert_title: None,
+            trigger_kind,
+            status,
+            attempt_count: 1,
+            max_attempts: 5,
+            next_attempt_at: now,
+            last_attempt_at: None,
+            lease_expires_at: None,
+            delivered_at: None,
+            response_code: Some(200),
+            error_message: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn cli_parses_notify_flags_and_defaults() {
+        let cli = Cli::try_parse_from(["threatdeck"]).unwrap();
+        assert!(!cli.notify_once);
+        assert_eq!(cli.notify_limit, 25);
+        assert!(cli.notify_test.is_none());
+        assert!(!cli.notify_log);
+        assert_eq!(cli.notify_log_limit, 50);
+
+        let cli =
+            Cli::try_parse_from(["threatdeck", "--notify-once", "--notify-limit", "10"]).unwrap();
+        assert!(cli.notify_once);
+        assert_eq!(cli.notify_limit, 10);
+
+        let cli = Cli::try_parse_from(["threatdeck", "--notify-test", "ops-hook"]).unwrap();
+        assert_eq!(cli.notify_test.as_deref(), Some("ops-hook"));
+
+        let cli = Cli::try_parse_from(["threatdeck", "--notify-log", "--notify-log-limit", "20"])
+            .unwrap();
+        assert!(cli.notify_log);
+        assert_eq!(cli.notify_log_limit, 20);
+    }
+
+    #[test]
+    fn execute_notify_once_sends_pending_alert_delivery() {
+        let (db, alert_id) = notify_test_setup();
+        let (addr, server) = crate::http::test_support::spawn_one_shot_server(
+            crate::http::test_support::response("200 OK", &[], r#"{"ok":true}"#),
+        );
+        let notification_id = notify_test_webhook(&db, "Ops Hook", &format!("http://{addr}/hook"));
+        db.enqueue_notification_delivery(
+            notification_id,
+            Some(alert_id),
+            crate::types::DeliveryTriggerKind::Alert,
+        )
+        .unwrap();
+
+        let summary = execute_notify_once(&db, 10, &crate::config::AppConfig::default()).unwrap();
+
+        assert_eq!(
+            summary,
+            crate::notify::DeliveryBatchSummary {
+                sent: 1,
+                retrying: 0,
+                failed: 0,
+            }
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn execute_notify_test_resolves_by_name_and_id_and_records_test_trigger() {
+        let (db, _alert_id) = notify_test_setup();
+        let (addr, server) = crate::http::test_support::spawn_one_shot_server(
+            crate::http::test_support::response("200 OK", &[], r#"{"ok":true}"#),
+        );
+        let notification_id = notify_test_webhook(&db, "Ops Hook", &format!("http://{addr}/hook"));
+
+        let outcome = execute_notify_test(&db, "ops hook", &crate::config::AppConfig::default())
+            .expect("test notification by name");
+        assert!(outcome.sent);
+        assert_eq!(outcome.notification_name, "Ops Hook");
+        assert_eq!(outcome.channel, crate::types::NotificationChannel::Webhook);
+        let deliveries = db
+            .list_notification_deliveries(Some(notification_id), 5)
+            .unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(
+            deliveries[0].trigger_kind,
+            crate::types::DeliveryTriggerKind::Test
+        );
+        assert_eq!(deliveries[0].status, crate::types::DeliveryStatus::Sent);
+        server.join().unwrap();
+
+        let (addr, server) = crate::http::test_support::spawn_one_shot_server(
+            crate::http::test_support::response("200 OK", &[], r#"{"ok":true}"#),
+        );
+        let second_id = notify_test_webhook(&db, "Second Hook", &format!("http://{addr}/hook"));
+
+        let outcome = execute_notify_test(
+            &db,
+            &second_id.to_string(),
+            &crate::config::AppConfig::default(),
+        )
+        .expect("test notification by numeric id");
+        assert!(outcome.sent);
+        assert_eq!(outcome.notification_name, "Second Hook");
+        server.join().unwrap();
+
+        let error = execute_notify_test(&db, "missing hook", &crate::config::AppConfig::default())
+            .expect_err("unknown target must fail");
+        assert!(error.to_string().contains("not found"), "{error}");
+    }
+
+    #[test]
+    fn format_notification_deliveries_renders_rows_and_strips_control_sequences() {
+        assert_eq!(
+            format_notification_deliveries(&[]),
+            "No notification deliveries found.\n"
+        );
+
+        let mut test_delivery = sample_notification_delivery(
+            1,
+            crate::types::DeliveryTriggerKind::Test,
+            crate::types::DeliveryStatus::Sent,
+        );
+        test_delivery.response_code = Some(204);
+
+        let mut failed_delivery = sample_notification_delivery(
+            2,
+            crate::types::DeliveryTriggerKind::Alert,
+            crate::types::DeliveryStatus::Failed,
+        );
+        failed_delivery.notification_name = Some("Alert \x1b[31mHook\x07".into());
+        failed_delivery.alert_id = Some(7);
+        failed_delivery.alert_title = Some("CVE-2025-0001 \x1b[31mboom\x07".into());
+        failed_delivery.attempt_count = 5;
+        failed_delivery.response_code = None;
+        failed_delivery.error_message = Some("bad \x1b[31mendpoint\x07".into());
+
+        let output = format_notification_deliveries(&[test_delivery, failed_delivery]);
+
+        for column in [
+            "ID",
+            "Created",
+            "Notification",
+            "Channel",
+            "Trigger",
+            "Alert",
+            "Status",
+            "Attempts",
+            "Code",
+        ] {
+            assert!(output.contains(column), "missing column {column}: {output}");
+        }
+        assert!(output.contains("Ops Hook"));
+        assert!(output.contains("Webhook"));
+        assert!(output.contains("test"));
+        assert!(output.contains("sent"));
+        assert!(output.contains("1/5"));
+        assert!(output.contains("204"));
+        assert!(output.contains("#7"));
+        assert!(output.contains("CVE-2025-0001"));
+        assert!(output.contains("boom"));
+        assert!(output.contains("failed"));
+        assert!(output.contains("5/5"));
+        assert!(output.contains("bad"));
+        assert!(output.contains("endpoint"));
+        assert!(!output.contains('\x1b'), "ESC survived: {output:?}");
+        assert!(!output.contains('\x07'), "BEL survived: {output:?}");
     }
 }

@@ -13,6 +13,8 @@ pub enum AutoFetchMessage {
         feeds_attempted: usize,
         feeds_succeeded: usize,
         alerts_created: usize,
+        notifications_sent: usize,
+        notifications_failed: usize,
         errors: Vec<String>,
     },
     Stopped,
@@ -90,6 +92,8 @@ impl AutoFetcher {
                                 feeds_attempted: 0,
                                 feeds_succeeded: 0,
                                 alerts_created: 0,
+                                notifications_sent: 0,
+                                notifications_failed: 0,
                                 errors: vec![format!("Failed to open DB: {}", e)],
                             },
                         );
@@ -118,6 +122,8 @@ impl AutoFetcher {
                                     feeds_attempted: 0,
                                     feeds_succeeded: 0,
                                     alerts_created: 0,
+                                    notifications_sent: 0,
+                                    notifications_failed: 0,
                                     errors: vec![format!("Failed to list feeds: {}", e)],
                                 },
                             ) {
@@ -141,6 +147,8 @@ impl AutoFetcher {
                                     feeds_attempted: 0,
                                     feeds_succeeded: 0,
                                     alerts_created: 0,
+                                    notifications_sent: 0,
+                                    notifications_failed: 0,
                                     errors: vec![format!("Failed to list keywords: {}", e)],
                                 },
                             ) {
@@ -205,6 +213,19 @@ impl AutoFetcher {
                                 ) {
                                     Ok(alerts) => {
                                         alerts_created += alerts.len();
+                                        if let Err(e) =
+                                            crate::notify::enqueue_for_alerts(&db, &alerts)
+                                        {
+                                            push_error(
+                                                &mut errors,
+                                                format!(
+                                                    "Notification enqueue failed: {}",
+                                                    crate::feed::diagnostics::redact_diagnostic_text(
+                                                        &e.to_string()
+                                                    )
+                                                ),
+                                            );
+                                        }
                                     }
                                     Err(e) => {
                                         push_error(
@@ -240,12 +261,35 @@ impl AutoFetcher {
                         }
                     }
 
+                    let (notifications_sent, notifications_failed) =
+                        match crate::notify::process_pending_deliveries(
+                            &db,
+                            50,
+                            tls_trust_store,
+                        ) {
+                            Ok(summary) => (summary.sent, summary.failed + summary.retrying),
+                            Err(e) => {
+                                push_error(
+                                    &mut errors,
+                                    format!(
+                                        "Notification delivery failed: {}",
+                                        crate::feed::diagnostics::redact_diagnostic_text(
+                                            &e.to_string()
+                                        )
+                                    ),
+                                );
+                                (0, 0)
+                            }
+                        };
+
                     if !send_msg(
                         &tx,
                         AutoFetchMessage::Completed {
                             feeds_attempted,
                             feeds_succeeded,
                             alerts_created,
+                            notifications_sent,
+                            notifications_failed,
                             errors,
                         },
                     ) {
@@ -283,8 +327,8 @@ impl Drop for AutoFetcher {
 mod tests {
     use super::*;
     use crate::config::AppConfig;
-    use crate::db::{Db, FeedCreate, FeedUpdate};
-    use crate::types::FeedType;
+    use crate::db::{Db, FeedCreate, FeedUpdate, KeywordCreate, KeywordUpdate, NotificationCreate};
+    use crate::types::{Criticality, DeliveryStatus, FeedType, NotificationChannel};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
@@ -608,6 +652,174 @@ mod tests {
                 "feed B should have been disabled"
             );
         }
+
+        drop(db);
+        cleanup_db(&db_path);
+    }
+
+    /// Spawns a one-shot loopback webhook that answers `200 OK` and returns the
+    /// JSON body it received.
+    fn spawn_capturing_webhook() -> (std::net::SocketAddr, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind webhook server");
+        let addr = listener.local_addr().expect("read webhook address");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept webhook client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set webhook read timeout");
+
+            let mut buffer = [0u8; 1024];
+            let mut request = Vec::new();
+            let header_end = loop {
+                let read = stream.read(&mut buffer).expect("read request headers");
+                assert!(read > 0, "client closed before sending headers");
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    break position + 4;
+                }
+            };
+
+            let header_text = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+            let content_length = header_text
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while request.len() < header_end + content_length {
+                let read = stream.read(&mut buffer).expect("read request body");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+
+            let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            stream
+                .write_all(response.as_bytes())
+                .expect("write webhook response");
+            stream.flush().expect("flush webhook response");
+
+            String::from_utf8_lossy(&request[header_end..]).into_owned()
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn auto_fetch_enqueues_and_delivers_alert_to_webhook() {
+        let db_path = temp_db_path("notify-delivery");
+        cleanup_db(&db_path);
+
+        let db = Db::open(&db_path).expect("open test db");
+        db.init_schema().expect("init test schema");
+        // Narrow the cycle down to one feed and one keyword so exactly one
+        // alert (and therefore one delivery) is produced.
+        for existing in db.list_feeds(None).expect("list seeded feeds") {
+            db.update_feed(
+                existing.id,
+                &FeedUpdate {
+                    enabled: Some(false),
+                    ..FeedUpdate::default()
+                },
+            )
+            .expect("disable seeded feed");
+        }
+        for keyword in db.list_keywords(false).expect("list seeded keywords") {
+            db.update_keyword(
+                keyword.id,
+                &KeywordUpdate {
+                    enabled: Some(false),
+                    ..KeywordUpdate::default()
+                },
+            )
+            .expect("disable seeded keyword");
+        }
+        db.create_keyword(&KeywordCreate {
+            pattern: "Ransomware".into(),
+            criticality: Criticality::Low,
+            enabled: true,
+            ..KeywordCreate::default()
+        })
+        .expect("create keyword");
+
+        let (rss_listener, rss_url) = loopback_listener();
+        let rss_server = serve_rss_once(rss_listener, || {});
+        db.create_feed(&FeedCreate {
+            name: "Loopback RSS".into(),
+            url: rss_url,
+            feed_type: FeedType::Rss,
+            enabled: true,
+            interval_secs: 300,
+            ..FeedCreate::default()
+        })
+        .expect("create loopback feed");
+
+        let (webhook_addr, webhook_server) = spawn_capturing_webhook();
+        db.create_notification(&NotificationCreate {
+            name: "Loopback webhook".into(),
+            channel: NotificationChannel::Webhook,
+            config_json: serde_json::json!({
+                "url": format!("http://{webhook_addr}/hook"),
+                "headers": {},
+            })
+            .to_string(),
+            enabled: true,
+            min_criticality: Criticality::Low,
+        })
+        .expect("create webhook notification");
+
+        let (tx, rx) = mpsc::channel();
+        let fetcher = AutoFetcher::spawn_with_interval(
+            db_path.clone(),
+            Duration::from_millis(10),
+            TlsTrustStore::Bundled,
+            AppConfig::default(),
+            tx,
+        )
+        .expect("spawn auto-fetcher");
+
+        let (alerts_created, notifications_sent, notifications_failed) =
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(AutoFetchMessage::Completed {
+                    alerts_created,
+                    notifications_sent,
+                    notifications_failed,
+                    ..
+                }) => (alerts_created, notifications_sent, notifications_failed),
+                Ok(AutoFetchMessage::Stopped) => {
+                    panic!("auto-fetcher stopped before completing a cycle")
+                }
+                Err(e) => panic!("timed out waiting for auto-fetch cycle: {}", e),
+            };
+
+        fetcher.stop();
+        rss_server.join().expect("join loopback rss server");
+        let request = webhook_server.join().expect("join webhook server");
+
+        assert!(
+            alerts_created >= 1,
+            "cycle should create at least one alert"
+        );
+        assert_eq!(notifications_sent, 1, "one webhook delivery should send");
+        assert_eq!(notifications_failed, 0, "delivery must not fail");
+
+        let payload: serde_json::Value =
+            serde_json::from_str(&request).expect("webhook body is JSON");
+        assert!(
+            payload["alert_id"].as_i64().unwrap_or(0) >= 1,
+            "payload should reference the alert: {payload}"
+        );
+        assert_eq!(payload["trigger_kind"], "alert");
+        assert_eq!(payload["keyword"], "Ransomware");
+
+        let deliveries = db
+            .list_notification_deliveries(None, 10)
+            .expect("list notification deliveries");
+        assert_eq!(deliveries.len(), 1, "exactly one delivery row expected");
+        assert_eq!(deliveries[0].status, DeliveryStatus::Sent);
+        assert_eq!(deliveries[0].response_code, Some(200));
 
         drop(db);
         cleanup_db(&db_path);

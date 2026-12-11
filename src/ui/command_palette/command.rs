@@ -57,6 +57,8 @@ pub enum CommandId {
     NotifyTestWebhook,
     NotifyTestEmail,
     NotifyOpenSettings,
+    NotifyTestSelected,
+    NotifyProcessPending,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +92,7 @@ pub enum CommandAvailability {
     WhenFeedSelected,
     WhenAlertSelected,
     WhenKeywordSelected,
+    WhenNotificationSelected,
     WhenNotificationRouteConfigured(NotificationRouteKind),
     WhenScreen(Screen),
     WhenScreenAlertSelected(Screen),
@@ -156,6 +159,8 @@ pub enum AppAction {
     NotifyTestDiscord,
     NotifyTestWebhook,
     NotifyTestEmail,
+    NotifyTestSelected,
+    NotifyProcessPending,
 }
 
 #[derive(Debug, Clone)]

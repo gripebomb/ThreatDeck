@@ -252,6 +252,33 @@ CREATE TABLE IF NOT EXISTS notifications (
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS notification_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    notification_id INTEGER NOT NULL,
+    alert_id INTEGER,
+    trigger_kind TEXT NOT NULL DEFAULT 'alert' CHECK(trigger_kind IN ('alert','enrichment','test')),
+    status TEXT NOT NULL CHECK(status IN ('pending','sending','sent','retrying','failed')),
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    next_attempt_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_attempt_at TIMESTAMP,
+    lease_expires_at TIMESTAMP,
+    delivered_at TIMESTAMP,
+    response_code INTEGER,
+    error_message TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (notification_id) REFERENCES notifications(id) ON DELETE CASCADE,
+    FOREIGN KEY (alert_id) REFERENCES alerts(id) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_notif_deliveries_alert_channel
+    ON notification_deliveries(alert_id, notification_id)
+    WHERE alert_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_notif_deliveries_poll
+    ON notification_deliveries(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_notif_deliveries_notif_created
+    ON notification_deliveries(notification_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS feed_health_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     feed_id INTEGER NOT NULL,

@@ -193,9 +193,11 @@ fn is_sensitive_query_key(name: &str) -> bool {
 
 /// Replaces credentials embedded in a URL with `REDACTED`.
 ///
-/// Userinfo is removed entirely and sensitive query parameter values are
-/// replaced. Non-sensitive query parameters and the rest of the URL are
-/// preserved. Input that is not a parseable URL is returned unchanged.
+/// Userinfo is removed entirely, sensitive query parameter values are
+/// replaced, and Discord webhook path tokens (`/api/webhooks/<id>/<token>`)
+/// are masked while the webhook id stays visible. Non-sensitive query
+/// parameters and the rest of the URL are preserved. Input that is not a
+/// parseable URL is returned unchanged.
 pub fn redact_url_credentials(raw: &str) -> String {
     let Ok(mut parsed) = url::Url::parse(raw) else {
         return raw.to_string();
@@ -228,6 +230,18 @@ pub fn redact_url_credentials(raw: &str) -> String {
         changed = true;
     }
 
+    if let Some(token_index) = discord_webhook_token_segment(&parsed) {
+        let mut segments = parsed
+            .path_segments()
+            .map(|segments| segments.map(str::to_string).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if segments.get(token_index).map(String::as_str) != Some("REDACTED") {
+            segments[token_index] = "REDACTED".to_string();
+            parsed.set_path(&format!("/{}", segments.join("/")));
+            changed = true;
+        }
+    }
+
     if changed {
         parsed.to_string()
     } else {
@@ -235,15 +249,44 @@ pub fn redact_url_credentials(raw: &str) -> String {
     }
 }
 
+/// Returns the index of the secret token segment when `parsed` looks like a
+/// Discord webhook endpoint (`/api/webhooks/<id>/<token>`, or
+/// `/webhooks/<id>/<token>` on a Discord host).
+///
+/// The webhook id stays visible so operators can identify the destination;
+/// only the token is masked.
+fn discord_webhook_token_segment(parsed: &url::Url) -> Option<usize> {
+    let segments = parsed.path_segments()?;
+    let segments = segments.collect::<Vec<_>>();
+    let webhooks_at = segments
+        .iter()
+        .position(|segment| segment.eq_ignore_ascii_case("webhooks"))?;
+    let api_prefixed = webhooks_at > 0
+        && segments
+            .get(webhooks_at - 1)
+            .is_some_and(|segment| segment.eq_ignore_ascii_case("api"));
+    let host_is_discord = parsed.host_str().is_some_and(|host| {
+        let host = host.to_ascii_lowercase();
+        host.ends_with("discord.com") || host.ends_with("discordapp.com")
+    });
+    if !api_prefixed && !host_is_discord {
+        return None;
+    }
+    // `/api/webhooks/<id>/<token>` -> token lives two segments after "webhooks".
+    let token_at = webhooks_at + 2;
+    (token_at < segments.len()).then_some(token_at)
+}
+
 /// Redacts credentials that appear anywhere in a free-form diagnostic string.
 ///
 /// Embedded `http(s)://` URLs are passed through [`redact_url_credentials`],
 /// inline `api_key=...`/`token=...`/`password=...` style assignments are
-/// masked, and `Authorization: Bearer ...` tokens are removed.
+/// masked, and credential-bearing header values (`Authorization: Bearer ...`,
+/// `Authorization: Basic ...`, `X-Api-Key: ...`, and friends) are removed.
 pub fn redact_diagnostic_text(input: &str) -> String {
     let urls = redact_embedded_urls(input);
     let pairs = redact_inline_secret_pairs(&urls);
-    redact_bearer_tokens(&pairs)
+    redact_header_secrets(&pairs)
 }
 
 fn find_next_url_start(lower: &str, from: usize) -> Option<usize> {
@@ -365,50 +408,77 @@ fn redact_inline_secret_pairs(input: &str) -> String {
     output
 }
 
-fn redact_bearer_tokens(input: &str) -> String {
+/// Header names whose values carry credentials.
+const CREDENTIAL_HEADER_NAMES: &[&str] = &["authorization", "x-api-key", "x-auth-token"];
+
+/// Authorization schemes that precede a credential token. A scheme word is
+/// consumed so only the secret itself is replaced.
+const AUTHORIZATION_SCHEMES: &[&str] = &["bearer", "basic", "token", "apikey", "digest"];
+
+fn redact_header_secrets(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
     let bytes = input.as_bytes();
     let mut output = String::with_capacity(input.len());
     let mut cursor = 0;
     let mut search = 0;
 
-    while let Some(relative) = lower[search..].find("authorization") {
-        let header_start = search + relative;
-        let mut index = header_start + "authorization".len();
+    while search < bytes.len() {
+        let mut next_header: Option<(usize, &str)> = None;
+        for name in CREDENTIAL_HEADER_NAMES {
+            if let Some(relative) = lower[search..].find(name) {
+                let start = search + relative;
+                let boundary = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+                if boundary && next_header.is_none_or(|(current, _)| start < current) {
+                    next_header = Some((start, name));
+                }
+            }
+        }
+        let Some((header_start, header_name)) = next_header else {
+            break;
+        };
+
+        let mut index = header_start + header_name.len();
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
         }
         if index >= bytes.len() || bytes[index] != b':' {
-            search = header_start + "authorization".len();
+            search = index.max(header_start + 1);
             continue;
         }
         index += 1;
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
         }
-        if !lower[index..].starts_with("bearer") {
-            search = index;
-            continue;
-        }
-        let mut token_start = index + "bearer".len();
-        if token_start >= bytes.len() || !bytes[token_start].is_ascii_whitespace() {
-            search = token_start;
-            continue;
-        }
-        token_start += 1;
-        if token_start >= bytes.len() || is_credential_value_delimiter(bytes[token_start]) {
-            search = token_start;
-            continue;
-        }
-        let mut token_end = token_start;
-        while token_end < bytes.len() && !is_credential_value_delimiter(bytes[token_end]) {
-            token_end += 1;
+
+        if header_name == "authorization" {
+            for scheme in AUTHORIZATION_SCHEMES {
+                if !lower[index..].starts_with(scheme) {
+                    continue;
+                }
+                let after_scheme = index + scheme.len();
+                if after_scheme < bytes.len() && bytes[after_scheme].is_ascii_whitespace() {
+                    index = after_scheme;
+                    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                        index += 1;
+                    }
+                }
+                break;
+            }
         }
 
-        output.push_str(&input[cursor..token_start]);
+        if index >= bytes.len() || is_credential_value_delimiter(bytes[index]) {
+            search = index.max(header_start + 1);
+            continue;
+        }
+        let mut value_end = index;
+        while value_end < bytes.len() && !is_credential_value_delimiter(bytes[value_end]) {
+            value_end += 1;
+        }
+
+        output.push_str(&input[cursor..index]);
         output.push_str("REDACTED");
-        cursor = token_end;
-        search = token_end;
+        cursor = value_end;
+        search = value_end;
     }
 
     output.push_str(&input[cursor..]);
@@ -738,6 +808,56 @@ mod tests {
     fn redact_url_credentials_leaves_clean_urls_untouched() {
         let clean = "https://example.invalid/feed.xml?format=json";
         assert_eq!(redact_url_credentials(clean), clean);
+    }
+
+    #[test]
+    fn redact_url_credentials_masks_discord_webhook_token() {
+        let redacted = redact_url_credentials("https://discord.com/api/webhooks/12345/SECRET_TOK");
+        assert!(
+            !redacted.contains("SECRET_TOK"),
+            "webhook token leaked: {redacted}"
+        );
+        assert_eq!(redacted, "https://discord.com/api/webhooks/12345/REDACTED");
+
+        let redacted = redact_url_credentials(
+            "https://discordapp.com/api/webhooks/12345/SECRET_TOK?wait=true",
+        );
+        assert!(!redacted.contains("SECRET_TOK"), "leaked: {redacted}");
+        assert!(redacted.contains("/api/webhooks/12345/REDACTED"));
+        assert!(redacted.contains("wait=true"));
+
+        let relative = redact_url_credentials("https://ptb.discord.com/webhooks/9/SECRET_TOK");
+        assert!(!relative.contains("SECRET_TOK"), "leaked: {relative}");
+
+        // A non-Discord path without the `/api/webhooks/` shape stays intact.
+        let clean = "https://example.invalid/hooks/not-a-discord-token";
+        assert_eq!(redact_url_credentials(clean), clean);
+    }
+
+    #[test]
+    fn redact_diagnostic_text_redacts_non_bearer_authorization_schemes() {
+        let raw = concat!(
+            "Authorization: Basic SUPER_SECRET_BASIC; ",
+            "authorization: Token SUPER_SECRET_TOKEN; ",
+            "Authorization: ApiKey SUPER_SECRET_APIKEY; ",
+            "Authorization: Digest SUPER_SECRET_DIGEST; ",
+            "X-Api-Key: SUPER_SECRET_X_API_KEY; ",
+            "X-Auth-Token: SUPER_SECRET_X_AUTH_TOKEN"
+        );
+        let redacted = redact_diagnostic_text(raw);
+
+        for secret in [
+            "SUPER_SECRET_BASIC",
+            "SUPER_SECRET_TOKEN",
+            "SUPER_SECRET_APIKEY",
+            "SUPER_SECRET_DIGEST",
+            "SUPER_SECRET_X_API_KEY",
+            "SUPER_SECRET_X_AUTH_TOKEN",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} leaked: {redacted}");
+        }
+        assert!(redacted.contains("Authorization: Basic REDACTED"));
+        assert!(redacted.contains("X-Api-Key: REDACTED"));
     }
 
     #[test]

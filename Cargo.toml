@@ -37,6 +37,8 @@ hex = "0.4"
 lettre = { version = "0.11", default-features = false, features = [
   "tokio1",
   "smtp-transport",
+  "native-tls",
+  "tokio1-native-tls",
   "rustls-tls",
   "tokio1-rustls-tls",
   "builder",

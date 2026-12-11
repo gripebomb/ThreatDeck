@@ -21,6 +21,21 @@ pub enum InputMode {
     Typing,
 }
 
+#[derive(Debug, Clone)]
+pub enum NotifyWorkerMessage {
+    DeliveriesProcessed {
+        sent: usize,
+        retrying: usize,
+        failed: usize,
+        error: Option<String>,
+    },
+    TestCompleted(crate::notify::TestDeliveryOutcome),
+    TestFailed {
+        notification_name: String,
+        error: String,
+    },
+}
+
 pub struct App {
     pub screen: Screen,
     pub prev_screen: Option<Screen>,
@@ -139,6 +154,12 @@ pub struct App {
     pub settings_notif_form_data: NotificationForm,
     pub settings_notif_form_edit_id: Option<i64>,
     pub settings_cleanup_preview: Option<u64>,
+    pub settings_notif_selected: usize,
+    pub settings_notif_deliveries: Vec<NotificationDeliveryRecord>,
+    pub settings_notif_latest_deliveries: HashMap<i64, NotificationDeliveryRecord>,
+    pub settings_notif_log_all: bool,
+    pub notify_worker_tx: mpsc::Sender<NotifyWorkerMessage>,
+    pub notify_worker_rx: mpsc::Receiver<NotifyWorkerMessage>,
 
     pub auto_fetcher: Option<AutoFetcher>,
     pub auto_fetch_rx: Option<mpsc::Receiver<AutoFetchMessage>>,
@@ -151,6 +172,7 @@ pub struct App {
 impl App {
     pub fn new(db: Db, config: AppConfig, paths: Paths) -> Self {
         let theme = get_runtime_theme(&config.theme);
+        let (notify_worker_tx, notify_worker_rx) = mpsc::channel();
         let mut app = Self {
             screen: Screen::Dashboard,
             prev_screen: None,
@@ -247,6 +269,12 @@ impl App {
             settings_notif_form_data: NotificationForm::default(),
             settings_notif_form_edit_id: None,
             settings_cleanup_preview: None,
+            settings_notif_selected: 0,
+            settings_notif_deliveries: Vec::new(),
+            settings_notif_latest_deliveries: HashMap::new(),
+            settings_notif_log_all: false,
+            notify_worker_tx,
+            notify_worker_rx,
             auto_fetcher: None,
             auto_fetch_rx: None,
             settings_tls_trust_store: TlsTrustStore::Bundled,
@@ -305,6 +333,8 @@ impl App {
                         feeds_attempted,
                         feeds_succeeded,
                         alerts_created,
+                        notifications_sent,
+                        notifications_failed,
                         errors,
                     } => {
                         self.refresh_dashboard();
@@ -313,17 +343,26 @@ impl App {
                         self.refresh_indicators();
                         self.refresh_feeds();
                         self.refresh_logs();
+                        self.refresh_notification_deliveries();
 
                         let mut msg_text = format!(
                             "Auto-fetched {}/{} feed(s), created {} alert(s)",
                             feeds_succeeded, feeds_attempted, alerts_created
                         );
-                        let notif_type = if errors.is_empty() {
-                            crate::types::NotificationType::Success
-                        } else {
+                        if notifications_sent > 0 || notifications_failed > 0 {
+                            msg_text.push_str(&format!(
+                                " — notifications: {} sent, {} failed",
+                                notifications_sent, notifications_failed
+                            ));
+                        }
+                        if !errors.is_empty() {
                             msg_text
                                 .push_str(&format!(" ({} error(s) — check logs)", errors.len()));
+                        }
+                        let notif_type = if !errors.is_empty() || notifications_failed > 0 {
                             crate::types::NotificationType::Warning
+                        } else {
+                            crate::types::NotificationType::Success
                         };
                         self.set_notification(msg_text, notif_type);
                     }
@@ -333,6 +372,58 @@ impl App {
                             crate::types::NotificationType::Info,
                         );
                     }
+                }
+            }
+        }
+
+        while let Ok(msg) = self.notify_worker_rx.try_recv() {
+            self.refresh_notification_deliveries();
+            match msg {
+                NotifyWorkerMessage::DeliveriesProcessed {
+                    sent,
+                    retrying,
+                    failed,
+                    error,
+                } => {
+                    if let Some(error) = error {
+                        self.set_notification(error, crate::types::NotificationType::Error);
+                    } else if failed > 0 || retrying > 0 {
+                        self.set_notification(
+                            format!(
+                                "Notifications: {} sent, {} failed, {} retrying",
+                                sent, failed, retrying
+                            ),
+                            crate::types::NotificationType::Warning,
+                        );
+                    } else if sent > 0 {
+                        self.set_notification(
+                            format!("Notifications: {} sent", sent),
+                            crate::types::NotificationType::Success,
+                        );
+                    }
+                }
+                NotifyWorkerMessage::TestCompleted(outcome) => {
+                    let message =
+                        crate::feed::diagnostics::redact_diagnostic_text(&outcome.message);
+                    let notification_type = if outcome.sent {
+                        crate::types::NotificationType::Success
+                    } else {
+                        crate::types::NotificationType::Error
+                    };
+                    self.set_notification(message, notification_type);
+                }
+                NotifyWorkerMessage::TestFailed {
+                    notification_name,
+                    error,
+                } => {
+                    self.set_notification(
+                        format!(
+                            "Test notification to '{}' failed: {}",
+                            notification_name,
+                            crate::feed::diagnostics::redact_diagnostic_text(&error)
+                        ),
+                        crate::types::NotificationType::Error,
+                    );
                 }
             }
         }
@@ -497,6 +588,10 @@ impl App {
             has_selected_feed: self.feeds_list.get(self.feeds_selected).is_some(),
             has_selected_alert: self.workbench_state.selected_alert_id().is_some(),
             has_selected_keyword: self.keywords_list.get(self.keywords_selected).is_some(),
+            has_selected_notification: self
+                .settings_notifications
+                .get(self.settings_notif_selected)
+                .is_some(),
             discord_configured: has_channel(NotificationChannel::Discord),
             webhook_configured: has_channel(NotificationChannel::Webhook),
             email_configured: has_channel(NotificationChannel::Email),
@@ -850,27 +945,72 @@ impl App {
                 );
             }
             AppAction::DoctorNotifications => {
-                self.set_notification(
-                    "Notification check not yet implemented".to_string(),
-                    crate::types::NotificationType::Warning,
-                );
+                if self.settings_notifications.is_empty() {
+                    self.set_notification(
+                        "No notification channels configured".to_string(),
+                        crate::types::NotificationType::Warning,
+                    );
+                } else {
+                    let total = self.settings_notifications.len();
+                    let mut valid = 0usize;
+                    let mut first_issue = None;
+                    for cfg in &self.settings_notifications {
+                        match crate::notify::diagnose_notification_config(cfg) {
+                            Ok(_) => valid += 1,
+                            Err(error) => {
+                                if first_issue.is_none() {
+                                    first_issue = Some(format!(
+                                        "{}: {}",
+                                        cfg.name,
+                                        crate::feed::diagnostics::redact_diagnostic_text(&error)
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    match first_issue {
+                        Some(issue) => self.set_notification(
+                            format!(
+                                "{} valid, {} invalid notification channel(s). First issue: {}",
+                                valid,
+                                total - valid,
+                                issue
+                            ),
+                            crate::types::NotificationType::Warning,
+                        ),
+                        None => self.set_notification(
+                            format!("All {} notification channel(s) are valid", valid),
+                            crate::types::NotificationType::Success,
+                        ),
+                    }
+                }
             }
             AppAction::NotifyTestDiscord => {
-                self.set_notification(
-                    "Discord test not yet implemented".to_string(),
-                    crate::types::NotificationType::Warning,
-                );
+                self.test_first_notification(NotificationChannel::Discord)
             }
             AppAction::NotifyTestWebhook => {
-                self.set_notification(
-                    "Webhook test not yet implemented".to_string(),
-                    crate::types::NotificationType::Warning,
-                );
+                self.test_first_notification(NotificationChannel::Webhook)
             }
-            AppAction::NotifyTestEmail => {
+            AppAction::NotifyTestEmail => self.test_first_notification(NotificationChannel::Email),
+            AppAction::NotifyTestSelected => {
+                if let Some(cfg) = self
+                    .settings_notifications
+                    .get(self.settings_notif_selected)
+                    .cloned()
+                {
+                    self.spawn_test_notification(cfg);
+                } else {
+                    self.set_notification(
+                        "No notification selected".to_string(),
+                        crate::types::NotificationType::Warning,
+                    );
+                }
+            }
+            AppAction::NotifyProcessPending => {
+                self.spawn_process_pending_notifications(50);
                 self.set_notification(
-                    "Email test not yet implemented".to_string(),
-                    crate::types::NotificationType::Warning,
+                    "Processing pending notifications...".to_string(),
+                    crate::types::NotificationType::Info,
                 );
             }
             AppAction::AlertFocusList => self.focus_alert_pane(AlertPane::List),
@@ -889,6 +1029,21 @@ impl App {
             AppAction::AlertTriageInvestigate => self.triage_investigate(),
             AppAction::AlertTriageEscalate => self.triage_escalate(),
             AppAction::AlertTriageClose => self.triage_close(),
+        }
+    }
+
+    fn test_first_notification(&mut self, channel: NotificationChannel) {
+        match self
+            .settings_notifications
+            .iter()
+            .find(|cfg| cfg.enabled && cfg.channel == channel)
+            .cloned()
+        {
+            Some(cfg) => self.spawn_test_notification(cfg),
+            None => self.set_notification(
+                format!("No enabled {channel:?} notification configured"),
+                crate::types::NotificationType::Warning,
+            ),
         }
     }
 
@@ -1189,6 +1344,10 @@ impl App {
                                         (summary.fetch_attempts_deleted, "fetch attempts"),
                                         (summary.enrichment_results_deleted, "enrichment results"),
                                         (summary.rate_limit_entries_deleted, "rate-limit entries"),
+                                        (
+                                            summary.notification_deliveries_deleted,
+                                            "notification deliveries",
+                                        ),
                                     ] {
                                         if removed > 0 {
                                             pruned.push(format!("{} {}", removed, label));
@@ -1625,20 +1784,41 @@ impl App {
                         let _ = self
                             .db
                             .prune_health_logs(feed.id, self.config.max_health_log_entries);
+                        let mut notification_error = None;
+                        match crate::notify::enqueue_for_alerts(&self.db, &alerts) {
+                            Ok(enqueued) => {
+                                if enqueued > 0 {
+                                    self.spawn_process_pending_notifications(50);
+                                }
+                            }
+                            Err(error) => {
+                                notification_error = Some(format!(
+                                    "Notification enqueue failed: {}",
+                                    crate::feed::diagnostics::redact_diagnostic_text(
+                                        &error.to_string()
+                                    )
+                                ));
+                            }
+                        }
+                        self.refresh_notification_deliveries();
                         self.refresh_feeds();
                         self.refresh_articles();
                         self.refresh_alerts();
                         self.refresh_indicators();
                         self.refresh_dashboard();
                         self.refresh_logs();
-                        self.set_notification(
-                            format!(
-                                "Fetched {} items and created {} alerts",
-                                item_count,
-                                alerts.len()
-                            ),
-                            NotificationType::Success,
-                        );
+                        if let Some(error) = notification_error {
+                            self.set_notification(error, NotificationType::Error);
+                        } else {
+                            self.set_notification(
+                                format!(
+                                    "Fetched {} items and created {} alerts",
+                                    item_count,
+                                    alerts.len()
+                                ),
+                                NotificationType::Success,
+                            );
+                        }
                     }
                     Err(e) => {
                         let mut attempt = outcome.attempt.clone();
@@ -1795,6 +1975,9 @@ impl App {
         if let Ok(notifs) = self.db.list_notifications() {
             self.settings_notifications = notifs;
         }
+        if self.settings_notif_selected >= self.settings_notifications.len() {
+            self.settings_notif_selected = self.settings_notifications.len().saturating_sub(1);
+        }
         if let Ok(providers) = self.db.list_enrichment_providers() {
             self.settings_enrichment_providers = providers;
         }
@@ -1807,6 +1990,160 @@ impl App {
         self.settings_retention_days = self.config.alert_retention_days;
         self.settings_theme_name = self.config.theme.clone();
         self.settings_tls_trust_store = self.config.network.tls_trust_store;
+        self.refresh_notification_deliveries();
+    }
+
+    /// Reloads the selected-channel delivery log and the per-channel "last
+    /// delivery" summary used by the Notifications settings table.
+    pub fn refresh_notification_deliveries(&mut self) {
+        if let Ok(latest) = self.db.get_latest_notification_deliveries() {
+            self.settings_notif_latest_deliveries = latest;
+        }
+        let filter_id = if self.settings_notif_log_all {
+            None
+        } else {
+            self.settings_notifications
+                .get(self.settings_notif_selected)
+                .map(|notification| notification.id)
+        };
+        match self.db.list_notification_deliveries(filter_id, 50) {
+            Ok(deliveries) => self.settings_notif_deliveries = deliveries,
+            Err(_) => self.settings_notif_deliveries.clear(),
+        }
+    }
+
+    /// Processes pending deliveries on a background thread so the TUI event
+    /// loop never blocks on transport I/O.
+    pub fn spawn_process_pending_notifications(&self, limit: usize) {
+        let db_path = self.paths.db_file.clone();
+        let tls_trust_store = self.settings_tls_trust_store;
+        let tx = self.notify_worker_tx.clone();
+        let error_tx = self.notify_worker_tx.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name("notify-worker".to_owned())
+            .spawn(move || {
+                let message = match Db::open(&db_path) {
+                    Ok(db) => {
+                        match crate::notify::process_pending_deliveries(&db, limit, tls_trust_store)
+                        {
+                            Ok(summary) => NotifyWorkerMessage::DeliveriesProcessed {
+                                sent: summary.sent,
+                                retrying: summary.retrying,
+                                failed: summary.failed,
+                                error: None,
+                            },
+                            Err(error) => NotifyWorkerMessage::DeliveriesProcessed {
+                                sent: 0,
+                                retrying: 0,
+                                failed: 0,
+                                error: Some(format!(
+                                    "Notification delivery failed: {}",
+                                    crate::feed::diagnostics::redact_diagnostic_text(
+                                        &error.to_string()
+                                    )
+                                )),
+                            },
+                        }
+                    }
+                    Err(error) => NotifyWorkerMessage::DeliveriesProcessed {
+                        sent: 0,
+                        retrying: 0,
+                        failed: 0,
+                        error: Some(format!(
+                            "Notification delivery failed: {}",
+                            crate::feed::diagnostics::redact_diagnostic_text(&error.to_string())
+                        )),
+                    },
+                };
+                let _ = tx.send(message);
+            });
+        if let Err(error) = spawn_result {
+            let _ = error_tx.send(NotifyWorkerMessage::DeliveriesProcessed {
+                sent: 0,
+                retrying: 0,
+                failed: 0,
+                error: Some(format!("failed to start notification worker: {error}")),
+            });
+        }
+    }
+
+    /// Sends a `[TEST]` notification through `cfg` on a background thread and
+    /// reports the outcome back through `notify_worker_rx`.
+    pub fn spawn_test_notification(&mut self, cfg: NotificationConfig) {
+        self.set_notification(
+            format!("Sending test notification to '{}'...", cfg.name),
+            NotificationType::Info,
+        );
+        let db_path = self.paths.db_file.clone();
+        let tls_trust_store = self.settings_tls_trust_store;
+        let tx = self.notify_worker_tx.clone();
+        let notification_name = cfg.name.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name("notify-test".to_owned())
+            .spawn(move || {
+                let message = match Db::open(&db_path) {
+                    Ok(db) => {
+                        match crate::notify::send_test_notification(&db, &cfg, tls_trust_store) {
+                            Ok(outcome) => NotifyWorkerMessage::TestCompleted(outcome),
+                            Err(error) => NotifyWorkerMessage::TestFailed {
+                                notification_name,
+                                error: format!(
+                                    "Test notification failed: {}",
+                                    crate::feed::diagnostics::redact_diagnostic_text(
+                                        &error.to_string()
+                                    )
+                                ),
+                            },
+                        }
+                    }
+                    Err(error) => NotifyWorkerMessage::TestFailed {
+                        notification_name,
+                        error: format!(
+                            "Test notification failed: {}",
+                            crate::feed::diagnostics::redact_diagnostic_text(&error.to_string())
+                        ),
+                    },
+                };
+                let _ = tx.send(message);
+            });
+        if let Err(error) = spawn_result {
+            self.set_notification(
+                format!("Unable to start test notification worker: {error}"),
+                NotificationType::Error,
+            );
+        }
+    }
+
+    /// Requeues failed/retrying deliveries and kicks the worker when anything
+    /// was actually requeued.
+    pub fn retry_failed_notifications(&mut self, notification_id: Option<i64>) {
+        match self
+            .db
+            .retry_failed_notification_deliveries(notification_id)
+        {
+            Ok(count) => {
+                self.refresh_notification_deliveries();
+                if count > 0 {
+                    self.spawn_process_pending_notifications(50);
+                    self.set_notification(
+                        format!("Retrying {} notification delivery(ies)", count),
+                        NotificationType::Info,
+                    );
+                } else {
+                    self.set_notification(
+                        "No failed or retrying deliveries to retry".to_string(),
+                        NotificationType::Info,
+                    );
+                }
+            }
+            Err(error) => self.set_notification(
+                format!(
+                    "Unable to retry notification deliveries: {}",
+                    crate::feed::diagnostics::redact_diagnostic_text(&error.to_string())
+                ),
+                NotificationType::Error,
+            ),
+        }
     }
 
     pub fn start_auto_fetch(&mut self) {
