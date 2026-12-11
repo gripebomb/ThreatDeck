@@ -10,7 +10,7 @@ pub fn fetch_article_text(url: &str, tls_trust_store: TlsTrustStore) -> Result<S
 
     let agent = crate::http::agent_builder(tls_trust_store)?
         .timeout(Duration::from_secs(20))
-        .user_agent("ThreatDeck/0.6.1 article reader")
+        .user_agent("ThreatDeck/0.7.0 article reader")
         .resolver(PublicOnlyResolver)
         .build();
     let response = agent
