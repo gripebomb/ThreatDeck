@@ -158,7 +158,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
             crate::types::ConfirmDialog::DeleteAlert { .. } => "Delete this alert?".to_string(),
             crate::types::ConfirmDialog::DeleteOldAlerts { count, .. } => {
-                format!("Delete {} old alerts?", count)
+                format!("Delete {} old alerts and older ingested data?", count)
             }
             crate::types::ConfirmDialog::DeleteNotification { name, .. } => {
                 format!("Delete notification '{}' ?", name)

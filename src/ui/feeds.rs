@@ -1,5 +1,5 @@
 use crate::app::{App, InputMode};
-use crate::feed::diagnostics::FetchAttempt;
+use crate::feed::diagnostics::{redact_diagnostic_text, redact_url_credentials, FetchAttempt};
 use crate::types::FeedType;
 use crate::ui::list::{motion_from_key, move_selection, selected_style};
 use crossterm::event::{KeyCode, KeyEvent};
@@ -81,7 +81,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 Cell::from(format!("{}s", ft.feed.interval_secs)),
                 Cell::from(last_fetch),
                 Cell::from(format!("{}", ft.feed.consecutive_failures)),
-                Cell::from(ft.feed.last_error.as_deref().unwrap_or("")),
+                Cell::from(redact_diagnostic_text(
+                    ft.feed.last_error.as_deref().unwrap_or(""),
+                )),
             ])
             .style(style)
         })
@@ -165,7 +167,7 @@ fn draw_detail(f: &mut Frame, app: &App) {
         .unwrap_or_else(|| "Last attempt:\n  none".to_string());
     let text = [
         format!("Name: {}", feed.feed.name),
-        format!("URL: {}", feed.feed.url),
+        format!("URL: {}", redact_url_credentials(&feed.feed.url)),
         format!("Type: {}", feed.feed.feed_type),
         format!("Enabled: {}", if feed.feed.enabled { "yes" } else { "no" }),
         format!("Interval: {}s", feed.feed.interval_secs),
@@ -220,8 +222,12 @@ fn format_attempt_detail(attempt: &FetchAttempt) -> String {
         (
             diagnostic.phase.label().to_string(),
             diagnostic.kind.label().to_string(),
-            diagnostic.summary.clone(),
-            diagnostic.detail.clone().unwrap_or_else(|| "none".into()),
+            redact_diagnostic_text(&diagnostic.summary),
+            diagnostic
+                .detail
+                .as_deref()
+                .map(redact_diagnostic_text)
+                .unwrap_or_else(|| "none".into()),
         )
     } else {
         ("n/a".into(), "n/a".into(), "none".into(), "none".into())
@@ -248,8 +254,8 @@ fn format_attempt_line(attempt: &FetchAttempt) -> String {
         let summary = attempt
             .diagnostic
             .as_ref()
-            .map(|diagnostic| diagnostic.summary.as_str())
-            .unwrap_or("Fetch failed");
+            .map(|diagnostic| redact_diagnostic_text(&diagnostic.summary))
+            .unwrap_or_else(|| "Fetch failed".to_string());
         format!("  {time} failed  {summary}")
     }
 }
@@ -753,5 +759,66 @@ fn submit_feed_form(app: &mut App) {
             format!("Error: {}", e),
             crate::types::NotificationType::Error,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_attempt_detail, format_attempt_line};
+    use crate::feed::diagnostics::{
+        FetchAttempt, FetchDiagnostic, FetchFailureKind, FetchFailurePhase,
+    };
+    use chrono::Utc;
+
+    fn credential_diagnostic() -> FetchDiagnostic {
+        FetchDiagnostic {
+            phase: FetchFailurePhase::HttpRequest,
+            kind: FetchFailureKind::Unknown,
+            summary: "request failed api_key=DUMMY_KEY".into(),
+            detail: Some(
+                "http://user:DUMMY_PASSWORD@example.invalid/feed?api_key=DUMMY_KEY&format=json"
+                    .into(),
+            ),
+            http_status: None,
+            url: "http://user:DUMMY_PASSWORD@example.invalid/feed".into(),
+            final_url: None,
+            elapsed_ms: 12,
+        }
+    }
+
+    fn credential_attempt(diagnostic: FetchDiagnostic) -> FetchAttempt {
+        FetchAttempt {
+            id: None,
+            feed_id: Some(1),
+            attempted_at: Some(Utc::now()),
+            success: false,
+            url: "http://user:DUMMY_PASSWORD@example.invalid/feed".into(),
+            final_url: None,
+            http_status: None,
+            elapsed_ms: 12,
+            diagnostic: Some(diagnostic),
+            items_seen: None,
+            items_new: None,
+        }
+    }
+
+    #[test]
+    fn attempt_detail_redacts_credentials() {
+        let attempt = credential_attempt(credential_diagnostic());
+
+        let rendered = format_attempt_detail(&attempt);
+
+        assert!(!rendered.contains("DUMMY_PASSWORD"), "password leaked");
+        assert!(!rendered.contains("DUMMY_KEY"), "api key leaked");
+        assert!(rendered.contains("format=json"));
+    }
+
+    #[test]
+    fn attempt_line_redacts_credentials() {
+        let attempt = credential_attempt(credential_diagnostic());
+
+        let rendered = format_attempt_line(&attempt);
+
+        assert!(!rendered.contains("DUMMY_KEY"), "api key leaked");
     }
 }

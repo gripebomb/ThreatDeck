@@ -198,12 +198,103 @@ impl Paths {
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {
-        fs::create_dir_all(&self.config_dir)
+        create_dir_all_private(&self.config_dir)
             .with_context(|| format!("creating config dir: {}", self.config_dir.display()))?;
-        fs::create_dir_all(&self.data_dir)
+        create_dir_all_private(&self.data_dir)
             .with_context(|| format!("creating data dir: {}", self.data_dir.display()))?;
         Ok(())
     }
+}
+
+/// Creates `path` (and any missing parents) restricted to the current user.
+///
+/// On Unix the directory is created with mode `0700` and then chmodded to
+/// `0700` again so a permissive `umask` or an already-existing looser
+/// directory cannot leave it readable by other users.
+#[cfg(unix)]
+pub(crate) fn create_dir_all_private(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .with_context(|| format!("creating private directory: {}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("securing directory permissions: {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn create_dir_all_private(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)
+        .with_context(|| format!("creating private directory: {}", path.display()))?;
+    Ok(())
+}
+
+/// Writes `contents` to `path`, creating or truncating it.
+///
+/// On Unix the file is opened with mode `0600` and chmodded to `0600` so a
+/// permissive `umask` or a pre-existing looser file cannot expose the data.
+#[cfg(unix)]
+pub(crate) fn write_file_private(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("writing file: {}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("securing file permissions: {}", path.display()))?;
+    file.write_all(contents)
+        .with_context(|| format!("writing file: {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn write_file_private(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .with_context(|| format!("writing file: {}", path.display()))?;
+    file.write_all(contents)
+        .with_context(|| format!("writing file: {}", path.display()))?;
+    Ok(())
+}
+
+/// Creates `path` exclusively and writes `contents` into it, erroring with
+/// `io::ErrorKind::AlreadyExists` when the path is already present.
+#[cfg(unix)]
+pub(crate) fn create_new_file_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    file.write_all(contents)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn create_new_file_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(contents)
 }
 
 pub fn load_app_config(path: &Path) -> Result<AppConfig> {
@@ -221,7 +312,13 @@ pub fn load_app_config(path: &Path) -> Result<AppConfig> {
 
 pub fn save_app_config(path: &Path, config: &AppConfig) -> Result<()> {
     let content = toml::to_string_pretty(config)?;
-    fs::write(path, content).with_context(|| format!("writing config file: {}", path.display()))?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_dir_all_private(parent)?;
+        }
+    }
+    write_file_private(path, content.as_bytes())
+        .with_context(|| format!("writing config file: {}", path.display()))?;
     Ok(())
 }
 
@@ -299,5 +396,74 @@ tls_trust_store = "anything"
         .unwrap_err();
 
         assert!(err.to_string().contains("unknown variant"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_dirs_creates_owner_only_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("threatdeck-paths-perms-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // Pre-create the config dir loosely to prove ensure_dirs tightens it.
+        let config_dir = root.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let paths = Paths {
+            config_dir: config_dir.clone(),
+            data_dir: root.join("data").join("nested"),
+            config_file: config_dir.join("config.toml"),
+            db_file: root.join("data").join("ThreatDeck.db"),
+        };
+        paths.ensure_dirs().unwrap();
+
+        for dir in [&paths.config_dir, &paths.data_dir] {
+            let mode = fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o700,
+                "{} expected mode 0700, got {:o}",
+                dir.display(),
+                mode
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_app_config_writes_owner_only_file_and_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("threatdeck-config-perms-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let path = root.join("config").join("config.toml");
+
+        save_app_config(&path, &AppConfig::default()).unwrap();
+
+        let dir_mode = fs::metadata(root.join("config"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "config dir not owner-only");
+        let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "config file not owner-only");
+
+        // Overwriting a pre-existing loose file must re-tighten it.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        save_app_config(&path, &AppConfig::default()).unwrap();
+        let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "overwritten config file not owner-only");
+
+        let loaded = load_app_config(&path).unwrap();
+        assert_eq!(loaded.auto_fetch.interval_minutes, 15);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

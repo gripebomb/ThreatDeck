@@ -274,6 +274,7 @@ impl App {
                 app.paths.db_file.clone(),
                 app.config.auto_fetch.interval_minutes,
                 app.config.network.tls_trust_store,
+                app.config.clone(),
                 tx,
             ) {
                 Ok(fetcher) => fetcher,
@@ -1142,11 +1143,21 @@ impl App {
     pub fn confirm_action(&mut self) {
         if let Some(dialog) = self.show_confirm.take() {
             match dialog {
-                ConfirmDialog::DeleteFeed { id, .. } => {
-                    let _ = self.db.delete_feed(id);
-                    self.refresh_feeds();
-                    self.set_notification("Feed deleted".into(), NotificationType::Success);
-                }
+                ConfirmDialog::DeleteFeed { id, .. } => match self.db.delete_feed(id) {
+                    Ok(()) => {
+                        self.refresh_feeds();
+                        self.set_notification("Feed deleted".into(), NotificationType::Success);
+                    }
+                    Err(e) => {
+                        self.refresh_feeds();
+                        self.set_notification(
+                                format!(
+                                    "Failed to delete feed (associated alerts may prevent deletion): {e}"
+                                ),
+                                NotificationType::Error,
+                            );
+                    }
+                },
                 ConfirmDialog::DeleteKeyword { id, .. } => {
                     let _ = self.db.delete_keyword(id);
                     self.refresh_keywords();
@@ -1168,10 +1179,34 @@ impl App {
                 ConfirmDialog::DeleteOldAlerts { cutoff, .. } => {
                     match self.db.delete_old_alerts(cutoff) {
                         Ok(count) => {
-                            self.set_notification(
-                                format!("Deleted {} old alerts", count),
-                                NotificationType::Success,
-                            );
+                            let mut message = format!("Deleted {} old alerts", count);
+                            let mut notification_type = NotificationType::Success;
+                            match self.db.prune_old_ingestion_data(cutoff) {
+                                Ok(summary) => {
+                                    let mut pruned = Vec::new();
+                                    for (removed, label) in [
+                                        (summary.feed_items_deleted, "feed items"),
+                                        (summary.fetch_attempts_deleted, "fetch attempts"),
+                                        (summary.enrichment_results_deleted, "enrichment results"),
+                                        (summary.rate_limit_entries_deleted, "rate-limit entries"),
+                                    ] {
+                                        if removed > 0 {
+                                            pruned.push(format!("{} {}", removed, label));
+                                        }
+                                    }
+                                    if !pruned.is_empty() {
+                                        message.push_str(&format!(
+                                            " and pruned {}",
+                                            pruned.join(", ")
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    message.push_str(&format!(" (pruning old data failed: {e})"));
+                                    notification_type = NotificationType::Error;
+                                }
+                            }
+                            self.set_notification(message, notification_type);
                             self.refresh_alerts();
                             self.refresh_indicators();
                             self.refresh_dashboard();
@@ -1783,6 +1818,7 @@ impl App {
             self.paths.db_file.clone(),
             self.settings_auto_fetch_interval,
             self.settings_tls_trust_store,
+            self.config.clone(),
             tx,
         ) {
             Ok(fetcher) => fetcher,
@@ -1902,7 +1938,9 @@ mod tests {
     use super::App;
     use crate::config::{AppConfig, Paths};
     use crate::db::{AlertCreate, Db, FeedCreate, KeywordCreate};
-    use crate::types::{AlertStatus, Criticality, FeedType, NotificationType, Screen};
+    use crate::types::{
+        AlertStatus, ConfirmDialog, Criticality, FeedType, NotificationType, Screen,
+    };
     use crate::ui::alerts::state::{AlertContextTab, AlertPane};
     use crate::ui::command_palette::{AppAction, CommandId};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -2311,6 +2349,52 @@ mod tests {
             .results
             .iter()
             .any(|result| result.command.id == CommandId::AlertExportSelectedMarkdown));
+        let _ = std::fs::remove_file(&app.paths.db_file);
+    }
+
+    #[test]
+    fn delete_feed_with_associated_alerts_reports_error_and_keeps_feed() {
+        let (mut app, feed_id, keyword_id) = setup_app("delete_feed_alert");
+        app.db
+            .create_alert(&AlertCreate {
+                feed_id,
+                keyword_id,
+                title: Some("Blocking alert".into()),
+                content_snippet: "content".into(),
+                criticality: Criticality::High,
+                content_hash: "delete-feed-with-alert".into(),
+                metadata_json: None,
+            })
+            .unwrap();
+        app.show_confirm = Some(ConfirmDialog::DeleteFeed {
+            id: feed_id,
+            name: "Test".into(),
+        });
+
+        app.confirm_action();
+
+        let (message, kind) = app.notification.as_ref().unwrap();
+        assert_eq!(*kind, NotificationType::Error);
+        assert!(message.contains("Failed to delete feed"));
+        assert_ne!(message, "Feed deleted");
+        assert!(app.db.get_feed(feed_id).unwrap().is_some());
+        let _ = std::fs::remove_file(&app.paths.db_file);
+    }
+
+    #[test]
+    fn delete_feed_without_alerts_succeeds() {
+        let (mut app, feed_id, _keyword_id) = setup_app("delete_feed_clean");
+        app.show_confirm = Some(ConfirmDialog::DeleteFeed {
+            id: feed_id,
+            name: "Test".into(),
+        });
+
+        app.confirm_action();
+
+        let (message, kind) = app.notification.as_ref().unwrap();
+        assert_eq!(*kind, NotificationType::Success);
+        assert_eq!(message, "Feed deleted");
+        assert!(app.db.get_feed(feed_id).unwrap().is_none());
         let _ = std::fs::remove_file(&app.paths.db_file);
     }
 

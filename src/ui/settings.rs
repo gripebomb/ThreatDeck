@@ -532,16 +532,20 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Char('i') if matches!(app.settings_tab, SettingsTab::General) => {
             app.config.ioc.enabled = !app.config.ioc.enabled;
+            restart_auto_fetch_if_active(app);
         }
         KeyCode::Char('j') if matches!(app.settings_tab, SettingsTab::General) => {
             app.config.ioc.extract_from_raw_json = !app.config.ioc.extract_from_raw_json;
+            restart_auto_fetch_if_active(app);
         }
         KeyCode::Char('e') if matches!(app.settings_tab, SettingsTab::General) => {
             app.config.enrichment.enabled = !app.config.enrichment.enabled;
+            restart_auto_fetch_if_active(app);
         }
         KeyCode::Char('o') if matches!(app.settings_tab, SettingsTab::General) => {
             app.config.enrichment.enrich_only_alert_indicators =
                 !app.config.enrichment.enrich_only_alert_indicators;
+            restart_auto_fetch_if_active(app);
         }
         KeyCode::Char('c') if matches!(app.settings_tab, SettingsTab::General) => {
             app.settings_tls_trust_store.toggle();
@@ -748,6 +752,12 @@ fn provider_health_message(
             "No local health check available for {}",
             provider.name
         )),
+    }
+}
+
+fn restart_auto_fetch_if_active(app: &mut App) {
+    if app.settings_auto_fetch_enabled || app.auto_fetcher.is_some() {
+        app.restart_auto_fetch();
     }
 }
 

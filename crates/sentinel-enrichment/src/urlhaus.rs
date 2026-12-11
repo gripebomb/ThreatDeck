@@ -6,10 +6,17 @@ use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use sentinel_ioc::IndicatorType;
 use serde_json::Value;
+use std::io::Read;
 use std::sync::Arc;
 
 const PROVIDER_NAME: &str = "urlhaus";
 const DEFAULT_BASE_URL: &str = "https://urlhaus-api.abuse.ch/v1";
+
+/// Maximum decoded response body accepted from URLHaus (10 MiB).
+///
+/// The limit is applied after transport decompression (for example gzip) so a
+/// small compressed payload cannot expand into an unbounded decoded body.
+pub const MAX_URLHAUS_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
 const SUPPORTED_TYPES: &[IndicatorType] = &[
     IndicatorType::Url,
     IndicatorType::Domain,
@@ -35,7 +42,10 @@ pub struct UreqUrlHausHttpClient {
 impl Default for UreqUrlHausHttpClient {
     fn default() -> Self {
         Self {
-            agent: ureq::AgentBuilder::new().build(),
+            agent: ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_secs(120))
+                .redirects(0)
+                .build(),
         }
     }
 }
@@ -53,15 +63,33 @@ impl UrlHausHttpClient for UreqUrlHausHttpClient {
         auth_key: &str,
         form: &[(&str, &str)],
     ) -> Result<Value, EnrichmentError> {
-        self.agent
+        let response = self
+            .agent
             .post(url)
             .set("Auth-Key", auth_key)
             .send_form(form)
-            .map_err(|err| EnrichmentError::Provider(format!("URLHaus request failed: {err}")))?
-            .into_json()
-            .map_err(|err| {
-                EnrichmentError::Provider(format!("URLHaus response was not JSON: {err}"))
-            })
+            .map_err(|err| EnrichmentError::Provider(format!("URLHaus request failed: {err}")))?;
+        if (300..400).contains(&response.status()) {
+            return Err(EnrichmentError::Provider(format!(
+                "URLHaus redirect ({}) rejected",
+                response.status()
+            )));
+        }
+
+        let mut limited = response.into_reader().take(MAX_URLHAUS_RESPONSE_BYTES + 1);
+        let mut body = Vec::new();
+        limited.read_to_end(&mut body).map_err(|err| {
+            EnrichmentError::Provider(format!("reading URLHaus response failed: {err}"))
+        })?;
+        if body.len() as u64 > MAX_URLHAUS_RESPONSE_BYTES {
+            return Err(EnrichmentError::Provider(format!(
+                "URLHaus response exceeded {MAX_URLHAUS_RESPONSE_BYTES} byte decoded body limit"
+            )));
+        }
+
+        serde_json::from_slice(&body).map_err(|err| {
+            EnrichmentError::Provider(format!("URLHaus response was not JSON: {err}"))
+        })
     }
 }
 
@@ -260,6 +288,12 @@ impl EnrichmentProvider for UrlHausProvider {
         request: &EnrichmentRequest,
         config: &ProviderConfig,
     ) -> Result<EnrichmentResult, EnrichmentError> {
+        if !config.enabled {
+            return Err(EnrichmentError::Disabled {
+                provider: PROVIDER_NAME.to_string(),
+            });
+        }
+
         let Some((endpoint, form)) =
             Self::request_parts(request.indicator_type, &request.normalized_value)
         else {
@@ -356,7 +390,10 @@ mod tests {
         })));
         let provider =
             UrlHausProvider::with_client(client.clone()).with_base_url("https://unit.test/v1");
-        let mut config = ProviderConfig::default();
+        let mut config = ProviderConfig {
+            enabled: true,
+            ..Default::default()
+        };
         config.values.insert("auth_key".into(), json!("test-key"));
 
         let result = provider
@@ -387,7 +424,10 @@ mod tests {
             "query_status": "no_results"
         })));
         let provider = UrlHausProvider::with_client(client);
-        let mut config = ProviderConfig::default();
+        let mut config = ProviderConfig {
+            enabled: true,
+            ..Default::default()
+        };
         config.values.insert("auth_key".into(), json!("test-key"));
 
         let result = provider
@@ -408,7 +448,10 @@ mod tests {
             "url_count": "3"
         })));
         let provider = UrlHausProvider::with_client(client.clone());
-        let mut config = ProviderConfig::default();
+        let mut config = ProviderConfig {
+            enabled: true,
+            ..Default::default()
+        };
         config.values.insert("auth_key".into(), json!("test-key"));
 
         provider
@@ -436,15 +479,175 @@ mod tests {
     #[tokio::test]
     async fn urlhaus_requires_auth_key() {
         let provider = UrlHausProvider::with_client(Arc::new(RecordingClient::new(json!({}))));
+        let config = ProviderConfig {
+            enabled: true,
+            ..Default::default()
+        };
 
         let err = provider
             .enrich(
                 &request(IndicatorType::Url, "http://bad.example/a"),
-                &ProviderConfig::default(),
+                &config,
             )
             .await
             .expect_err("missing auth key fails");
 
         assert!(err.to_string().contains("Auth-Key"));
+    }
+
+    #[tokio::test]
+    async fn urlhaus_disabled_provider_never_calls_http_client() {
+        let client = Arc::new(RecordingClient::new(json!({"query_status": "ok"})));
+        let provider = UrlHausProvider::with_client(client.clone());
+        let mut config = ProviderConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        config.values.insert("auth_key".into(), json!("test-key"));
+
+        let err = provider
+            .enrich(
+                &request(IndicatorType::Url, "http://bad.example/a"),
+                &config,
+            )
+            .await
+            .expect_err("disabled provider fails");
+
+        assert!(matches!(err, EnrichmentError::Disabled { .. }), "{err:?}");
+        assert!(client.calls.lock().unwrap().is_empty());
+    }
+
+    fn gzip(payload: &[u8]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(payload).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn spawn_gzip_server(body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
+            stream.flush().unwrap();
+        });
+        (format!("http://{address}/v1/url/"), handle)
+    }
+
+    fn spawn_redirect_server(location: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+        (format!("http://{address}/v1/url/"), handle)
+    }
+
+    #[test]
+    fn ureq_client_rejects_response_that_decodes_past_limit() {
+        let mut payload = String::with_capacity(11 * 1024 * 1024 + 64);
+        payload.push_str("{\"query_status\":\"ok\",\"padding\":\"");
+        payload.push_str(&" ".repeat(11 * 1024 * 1024));
+        payload.push_str("\"}");
+        assert!(payload.len() as u64 > MAX_URLHAUS_RESPONSE_BYTES);
+
+        let compressed = gzip(payload.as_bytes());
+        assert!(
+            (compressed.len() as u64) < MAX_URLHAUS_RESPONSE_BYTES,
+            "wire size must stay small to prove the decoded limit is enforced"
+        );
+
+        let (url, server) = spawn_gzip_server(compressed);
+        let client = UreqUrlHausHttpClient::default();
+
+        let err = client
+            .post_form(&url, "test-key", &[("url", "http://bad.example/a")])
+            .expect_err("oversized decoded response is rejected");
+
+        server.join().unwrap();
+        match err {
+            EnrichmentError::Provider(message) => {
+                assert!(
+                    message.contains("decoded body limit"),
+                    "expected decoded body limit error, got {message}"
+                );
+            }
+            other => panic!("expected provider error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ureq_client_accepts_small_gzip_json_response() {
+        let payload = br#"{"query_status":"ok","url_status":"online"}"#;
+        let (url, server) = spawn_gzip_server(gzip(payload));
+        let client = UreqUrlHausHttpClient::default();
+
+        let value = client
+            .post_form(&url, "test-key", &[("url", "http://bad.example/a")])
+            .expect("small gzip response parses");
+
+        server.join().unwrap();
+        assert_eq!(
+            value.get("query_status").and_then(Value::as_str),
+            Some("ok")
+        );
+    }
+
+    #[test]
+    fn ureq_client_rejects_redirect_instead_of_following_it() {
+        let (url, server) = spawn_redirect_server("http://127.0.0.1:9/redirect-target");
+        let client = UreqUrlHausHttpClient::default();
+
+        let err = client
+            .post_form(&url, "test-key", &[("url", "http://bad.example/a")])
+            .expect_err("302 response is rejected");
+
+        server.join().unwrap();
+        match err {
+            EnrichmentError::Provider(message) => {
+                assert!(message.to_lowercase().contains("redirect"), "{message}");
+            }
+            other => panic!("expected provider error, got {other:?}"),
+        }
     }
 }

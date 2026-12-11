@@ -92,7 +92,8 @@ impl NotifyEngine {
             request = request.set(k, v);
         }
 
-        request.send_json(payload).context("webhook POST failed")?;
+        let response = request.send_json(payload).context("webhook POST failed")?;
+        crate::http::reject_redirect(response, "webhook notification")?;
         Ok(())
     }
 
@@ -109,10 +110,11 @@ impl NotifyEngine {
 
         let payload = discord_payload(alert, feed, keyword, context);
 
-        crate::http::agent(tls_trust_store)?
+        let response = crate::http::agent(tls_trust_store)?
             .post(&discord_cfg.webhook_url)
             .send_json(payload)
             .context("Discord webhook failed")?;
+        crate::http::reject_redirect(response, "Discord notification")?;
         Ok(())
     }
 }
@@ -345,6 +347,47 @@ mod tests {
             enabled: true,
             created_at: Utc::now(),
         }
+    }
+
+    fn webhook_config(url: &str) -> NotificationConfig {
+        NotificationConfig {
+            id: 1,
+            name: "Webhook".into(),
+            channel: NotificationChannel::Webhook,
+            config_json: serde_json::json!({ "url": url, "headers": {} }).to_string(),
+            enabled: true,
+            min_criticality: Criticality::Low,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn send_webhook_rejects_redirect() {
+        use crate::http::test_support::{response, spawn_one_shot_server};
+
+        let (addr, server) = spawn_one_shot_server(response(
+            "302 Found",
+            &[("Location", "http://127.0.0.1:1/steal")],
+            "",
+        ));
+        let cfg = webhook_config(&format!("http://{addr}/hook"));
+        let context = AlertNotificationContext::default();
+
+        let error = NotifyEngine::send_webhook(
+            &cfg,
+            &alert(),
+            &feed(),
+            &keyword(),
+            &context,
+            TlsTrustStore::Bundled,
+        )
+        .expect_err("redirecting webhook must not be treated as delivered");
+
+        assert!(
+            format!("{error:#}").contains("rejected by redirect policy"),
+            "unexpected error: {error:#}"
+        );
+        server.join().expect("redirect server thread");
     }
 
     #[test]

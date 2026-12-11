@@ -3,9 +3,16 @@ use crate::normalize;
 use crate::patterns;
 use crate::types::{ExtractedIndicator, ExtractionField, ExtractionInput, IndicatorType};
 use regex::Match;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 const SURROUNDING_TEXT_CHARS: usize = 120;
+
+struct ExtractionState<'a> {
+    seen_spans: BTreeMap<usize, usize>,
+    seen_keys: &'a mut HashSet<(IndicatorType, String)>,
+    max_indicators: usize,
+    dedupe: bool,
+}
 
 #[derive(Debug, Default)]
 pub struct IocExtractor {
@@ -22,23 +29,66 @@ impl IocExtractor {
     }
 
     pub fn extract(&self, input: &ExtractionInput<'_>) -> Vec<ExtractedIndicator> {
-        let mut indicators = Vec::new();
-        for field in &input.fields {
-            self.extract_field(field, &mut indicators);
-        }
-        indicators
-            .into_iter()
-            .filter(|indicator| !self.ignore_list.is_ignored(indicator))
-            .collect()
+        self.extract_internal(input, usize::MAX, false)
     }
 
-    fn extract_field(&self, field: &ExtractionField<'_>, indicators: &mut Vec<ExtractedIndicator>) {
-        let mut seen_spans = HashSet::new();
+    /// Extracts indicators until `max_indicators` distinct normalized
+    /// indicators have been collected, avoiding work on inputs that would only
+    /// be truncated later.
+    pub fn extract_with_limit(
+        &self,
+        input: &ExtractionInput<'_>,
+        max_indicators: usize,
+    ) -> Vec<ExtractedIndicator> {
+        self.extract_internal(input, max_indicators, true)
+    }
+
+    fn extract_internal(
+        &self,
+        input: &ExtractionInput<'_>,
+        max_indicators: usize,
+        dedupe: bool,
+    ) -> Vec<ExtractedIndicator> {
+        let mut indicators = Vec::new();
+        if max_indicators == 0 {
+            return indicators;
+        }
+
+        let mut seen_keys = HashSet::new();
+        for field in &input.fields {
+            self.extract_field(
+                field,
+                max_indicators,
+                dedupe,
+                &mut seen_keys,
+                &mut indicators,
+            );
+            if indicators.len() >= max_indicators {
+                break;
+            }
+        }
+        indicators
+    }
+
+    fn extract_field(
+        &self,
+        field: &ExtractionField<'_>,
+        max_indicators: usize,
+        dedupe: bool,
+        seen_keys: &mut HashSet<(IndicatorType, String)>,
+        indicators: &mut Vec<ExtractedIndicator>,
+    ) {
+        let mut state = ExtractionState {
+            seen_spans: BTreeMap::new(),
+            seen_keys,
+            max_indicators,
+            dedupe,
+        };
 
         self.scan_matches(
             field,
             patterns::url().find_iter(field.text),
-            &mut seen_spans,
+            &mut state,
             indicators,
             |value| {
                 normalize::normalize_url(value).map(|(normalized, indicator_type)| {
@@ -58,7 +108,7 @@ impl IocExtractor {
         self.scan_matches(
             field,
             patterns::email().find_iter(field.text),
-            &mut seen_spans,
+            &mut state,
             indicators,
             |value| {
                 normalize::normalize_email(value)
@@ -69,7 +119,7 @@ impl IocExtractor {
         self.scan_matches(
             field,
             patterns::onion_domain().find_iter(field.text),
-            &mut seen_spans,
+            &mut state,
             indicators,
             |value| {
                 normalize::normalize_onion_domain(value)
@@ -80,7 +130,7 @@ impl IocExtractor {
         self.scan_matches(
             field,
             patterns::sha256().find_iter(field.text),
-            &mut seen_spans,
+            &mut state,
             indicators,
             |value| {
                 normalize::normalize_hash(value, 64)
@@ -91,7 +141,7 @@ impl IocExtractor {
         self.scan_matches(
             field,
             patterns::sha1().find_iter(field.text),
-            &mut seen_spans,
+            &mut state,
             indicators,
             |value| {
                 normalize::normalize_hash(value, 40)
@@ -102,7 +152,7 @@ impl IocExtractor {
         self.scan_matches(
             field,
             patterns::md5().find_iter(field.text),
-            &mut seen_spans,
+            &mut state,
             indicators,
             |value| {
                 normalize::normalize_hash(value, 32)
@@ -113,7 +163,7 @@ impl IocExtractor {
         self.scan_matches(
             field,
             patterns::cve().find_iter(field.text),
-            &mut seen_spans,
+            &mut state,
             indicators,
             |value| {
                 normalize::normalize_cve(value)
@@ -124,7 +174,7 @@ impl IocExtractor {
         self.scan_matches(
             field,
             patterns::mitre_technique().find_iter(field.text),
-            &mut seen_spans,
+            &mut state,
             indicators,
             |value| {
                 normalize::normalize_mitre_technique(value)
@@ -135,7 +185,7 @@ impl IocExtractor {
         self.scan_matches(
             field,
             patterns::ipv4().find_iter(field.text),
-            &mut seen_spans,
+            &mut state,
             indicators,
             |value| {
                 normalize::normalize_ipv4(value)
@@ -146,7 +196,7 @@ impl IocExtractor {
         self.scan_matches(
             field,
             patterns::ipv6().find_iter(field.text),
-            &mut seen_spans,
+            &mut state,
             indicators,
             |value| {
                 normalize::normalize_ipv6(value)
@@ -157,7 +207,7 @@ impl IocExtractor {
         self.scan_matches(
             field,
             patterns::domain().find_iter(field.text),
-            &mut seen_spans,
+            &mut state,
             indicators,
             |value| {
                 normalize::normalize_domain(value)
@@ -170,7 +220,7 @@ impl IocExtractor {
         &self,
         field: &ExtractionField<'_>,
         matches: I,
-        seen_spans: &mut HashSet<(usize, usize)>,
+        state: &mut ExtractionState<'_>,
         indicators: &mut Vec<ExtractedIndicator>,
         normalize_match: F,
     ) where
@@ -178,7 +228,10 @@ impl IocExtractor {
         F: Fn(&str) -> Option<(IndicatorType, String, Option<u8>)>,
     {
         for matched in matches {
-            if overlaps_seen(matched.start(), matched.end(), seen_spans) {
+            if indicators.len() >= state.max_indicators {
+                break;
+            }
+            if overlaps_seen(&state.seen_spans, matched.start(), matched.end()) {
                 continue;
             }
 
@@ -190,8 +243,8 @@ impl IocExtractor {
 
             let start_offset = matched.start();
             let end_offset = matched.start() + raw.len();
-            seen_spans.insert((start_offset, end_offset));
-            indicators.push(ExtractedIndicator {
+            state.seen_spans.insert(start_offset, end_offset);
+            let indicator = ExtractedIndicator {
                 indicator_type,
                 value: raw.to_string(),
                 normalized_value,
@@ -200,7 +253,19 @@ impl IocExtractor {
                 end_offset,
                 surrounding_text: surrounding_text(field.text, start_offset, end_offset),
                 confidence_hint,
-            });
+            };
+
+            if self.ignore_list.is_ignored(&indicator) {
+                continue;
+            }
+            if state.dedupe
+                && !state
+                    .seen_keys
+                    .insert((indicator.indicator_type, indicator.normalized_value.clone()))
+            {
+                continue;
+            }
+            indicators.push(indicator);
         }
     }
 }
@@ -209,10 +274,28 @@ pub fn extract_indicators(input: &ExtractionInput<'_>) -> Vec<ExtractedIndicator
     IocExtractor::new().extract(input)
 }
 
-fn overlaps_seen(start: usize, end: usize, seen_spans: &HashSet<(usize, usize)>) -> bool {
-    seen_spans
-        .iter()
-        .any(|(seen_start, seen_end)| start < *seen_end && end > *seen_start)
+/// Extracts at most `max_indicators` distinct normalized indicators.
+pub fn extract_indicators_with_limit(
+    input: &ExtractionInput<'_>,
+    max_indicators: usize,
+) -> Vec<ExtractedIndicator> {
+    IocExtractor::new().extract_with_limit(input, max_indicators)
+}
+
+fn overlaps_seen(seen_spans: &BTreeMap<usize, usize>, start: usize, end: usize) -> bool {
+    // Accepted spans never overlap, so only the immediate predecessor (by
+    // start offset) and the first successor can conflict with `[start, end)`.
+    if let Some((_, previous_end)) = seen_spans.range(..=start).next_back() {
+        if *previous_end > start {
+            return true;
+        }
+    }
+    if let Some((next_start, _)) = seen_spans.range(start..end).next() {
+        if *next_start < end {
+            return true;
+        }
+    }
+    false
 }
 
 fn surrounding_text(text: &str, start: usize, end: usize) -> String {
@@ -385,6 +468,68 @@ mod tests {
         assert_eq!(cve.start_offset, 7);
         assert_eq!(cve.end_offset, 21);
         assert_eq!(cve.surrounding_text, text);
+    }
+
+    #[test]
+    fn nested_url_components_do_not_duplicate_indicators() {
+        let text = "Seen at http://192.0.2.10/evil/path and evil.example.net";
+        let indicators = extract_indicators(&input(text));
+
+        let urls = indicators
+            .iter()
+            .filter(|indicator| indicator.indicator_type == IndicatorType::Url)
+            .map(|indicator| indicator.normalized_value.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(urls, vec!["http://192.0.2.10/evil/path"]);
+
+        assert!(
+            indicators
+                .iter()
+                .all(|indicator| indicator.indicator_type != IndicatorType::Ipv4),
+            "IP nested inside an accepted URL must be skipped: {indicators:#?}"
+        );
+
+        let domains = indicators
+            .iter()
+            .filter(|indicator| indicator.indicator_type == IndicatorType::Domain)
+            .map(|indicator| indicator.normalized_value.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(domains, vec!["evil.example.net"]);
+    }
+
+    #[test]
+    fn extracts_one_thousand_non_overlapping_cves() {
+        let mut text = String::new();
+        for id in 0..1000 {
+            text.push_str(&format!("CVE-2025-{id:05} "));
+        }
+
+        let indicators = extract_indicators(&input(&text));
+        let cves = indicators
+            .iter()
+            .filter(|indicator| indicator.indicator_type == IndicatorType::Cve)
+            .collect::<Vec<_>>();
+
+        assert_eq!(cves.len(), 1000);
+        assert_eq!(cves[0].normalized_value, "CVE-2025-00000");
+        assert_eq!(cves[999].normalized_value, "CVE-2025-00999");
+    }
+
+    #[test]
+    fn extract_with_limit_stops_at_requested_count() {
+        let mut text = String::new();
+        for id in 0..800 {
+            text.push_str(&format!("CVE-2025-{id:05} "));
+        }
+        let input = input(&text);
+
+        let limited = extract_indicators_with_limit(&input, 250);
+        assert_eq!(limited.len(), 250);
+        assert!(limited
+            .iter()
+            .all(|indicator| indicator.indicator_type == IndicatorType::Cve));
+        assert_eq!(limited[249].normalized_value, "CVE-2025-00249");
+        assert!(extract_indicators_with_limit(&input, 0).is_empty());
     }
 
     #[test]

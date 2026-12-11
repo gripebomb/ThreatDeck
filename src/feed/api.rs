@@ -14,6 +14,14 @@ impl ApiFetcher {
 
 impl crate::feed::FeedFetcher for ApiFetcher {
     fn fetch(&self, feed: &Feed, tls_trust_store: TlsTrustStore) -> Result<FeedResult> {
+        if crate::feed::feed_has_credentials(feed) && !crate::feed::has_https_scheme(&feed.url) {
+            anyhow::bail!(
+                "feed '{}' has API credentials configured; refusing cleartext URL {} because credentials require https://",
+                feed.name,
+                feed.url
+            );
+        }
+
         let agent = crate::http::agent(tls_trust_store)?;
         let mut request = agent.get(&feed.url);
 
@@ -35,6 +43,7 @@ impl crate::feed::FeedFetcher for ApiFetcher {
         }
 
         let response = request.call().context("API feed request failed")?;
+        let response = crate::http::reject_redirect(response, "API feed request")?;
         let body = response
             .into_string()
             .context("reading API response body")?;
@@ -128,4 +137,89 @@ fn parse_date(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
                 .and_then(|d| d.and_hms_opt(0, 0, 0))
                 .map(|dt| chrono::DateTime::from_naive_utc_and_offset(dt, chrono::Utc))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feed::FeedFetcher;
+    use crate::http::test_support::{
+        response, spawn_one_shot_server, test_feed, UntouchedListener,
+    };
+    use crate::types::FeedType;
+
+    #[test]
+    fn fetch_refuses_redirect_without_contacting_destination() {
+        let guarded = UntouchedListener::bind();
+        let location = guarded.url("/steal");
+        let (addr, server) = spawn_one_shot_server(response(
+            "302 Found",
+            &[("Location", location.as_str())],
+            "",
+        ));
+
+        let feed = test_feed(FeedType::Api, &format!("http://{addr}/api"));
+        let error = ApiFetcher::new(None)
+            .fetch(&feed, TlsTrustStore::Bundled)
+            .expect_err("redirect should be refused");
+
+        assert!(
+            format!("{error:#}").contains("rejected by redirect policy"),
+            "unexpected error: {error:#}"
+        );
+        guarded.assert_no_connection();
+        server.join().expect("redirect server thread");
+    }
+
+    #[test]
+    fn fetch_refuses_cleartext_api_key_without_connecting() {
+        let listener = UntouchedListener::bind();
+        let mut feed = test_feed(FeedType::Api, &listener.url("/api"));
+        feed.api_key = Some("secret-key".to_string());
+
+        let error = ApiFetcher::new(None)
+            .fetch(&feed, TlsTrustStore::Bundled)
+            .expect_err("cleartext credentials should be refused");
+
+        assert!(
+            format!("{error:#}").to_lowercase().contains("https"),
+            "error should explain the HTTPS requirement: {error:#}"
+        );
+        listener.assert_no_connection();
+    }
+
+    #[test]
+    fn fetch_refuses_uppercase_cleartext_api_key_without_connecting() {
+        let listener = UntouchedListener::bind();
+        let mut feed = test_feed(
+            FeedType::Api,
+            &listener.url("/api").replacen("http://", "HTTP://", 1),
+        );
+        feed.api_key = Some("secret-key".to_string());
+
+        let error = ApiFetcher::new(None)
+            .fetch(&feed, TlsTrustStore::Bundled)
+            .expect_err("cleartext credentials should be refused regardless of scheme case");
+
+        assert!(
+            format!("{error:#}").to_lowercase().contains("https"),
+            "error should explain the HTTPS requirement: {error:#}"
+        );
+        listener.assert_no_connection();
+    }
+
+    #[test]
+    fn fetch_allows_cleartext_without_credentials() {
+        let (addr, server) =
+            spawn_one_shot_server(response("200 OK", &[], r#"{"items":[{"title":"hello"}]}"#));
+
+        let feed = test_feed(FeedType::Api, &format!("http://{addr}/api"));
+        let result = ApiFetcher::new(None)
+            .fetch(&feed, TlsTrustStore::Bundled)
+            .expect("cleartext fetch without credentials should succeed");
+
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].title.as_deref(), Some("hello"));
+        server.join().expect("API response server thread");
+    }
 }

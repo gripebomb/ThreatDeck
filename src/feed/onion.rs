@@ -23,12 +23,12 @@ impl crate::feed::FeedFetcher for OnionFetcher {
             .proxy(ureq::Proxy::new(proxy_url).context("invalid proxy URL")?)
             .build();
 
-        let body = agent
+        let response = agent
             .get(&feed.url)
             .call()
-            .context("Onion site fetch failed — ensure Tor + Privoxy are running")?
-            .into_string()
-            .context("reading onion site body")?;
+            .context("Onion site fetch failed — ensure Tor + Privoxy are running")?;
+        let response = crate::http::reject_redirect(response, "Onion site fetch")?;
+        let body = response.into_string().context("reading onion site body")?;
 
         let cleaned = body.split_whitespace().collect::<Vec<_>>().join(" ");
         let hash = crate::feed::utils::hash_content(&cleaned);

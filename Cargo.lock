@@ -32,6 +32,7 @@ dependencies = [
  "tokio",
  "toml",
  "ureq",
+ "url",
 ]
 
 [[package]]
@@ -2247,6 +2248,7 @@ version = "0.1.2"
 dependencies = [
  "async-trait",
  "chrono",
+ "flate2",
  "sentinel-ioc",
  "serde",
  "serde_json",

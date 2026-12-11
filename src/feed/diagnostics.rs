@@ -63,6 +63,7 @@ pub enum FetchFailureKind {
     HttpStatusClientError,
     HttpStatusServerError,
     TooManyRedirects,
+    RedirectRefused,
     BodyReadFailed,
     InvalidXml,
     InvalidJson,
@@ -83,6 +84,7 @@ impl FetchFailureKind {
             Self::HttpStatusClientError => "HTTP client error",
             Self::HttpStatusServerError => "HTTP server error",
             Self::TooManyRedirects => "too many redirects",
+            Self::RedirectRefused => "redirect refused",
             Self::BodyReadFailed => "body read failed",
             Self::InvalidXml => "invalid XML",
             Self::InvalidJson => "invalid JSON",
@@ -103,6 +105,7 @@ impl FetchFailureKind {
             "HTTP client error" => Self::HttpStatusClientError,
             "HTTP server error" => Self::HttpStatusServerError,
             "too many redirects" => Self::TooManyRedirects,
+            "redirect refused" => Self::RedirectRefused,
             "body read failed" => Self::BodyReadFailed,
             "invalid XML" => Self::InvalidXml,
             "invalid JSON" => Self::InvalidJson,
@@ -140,6 +143,278 @@ pub struct FetchAttempt {
     pub items_new: Option<usize>,
 }
 
+/// Query-string keys whose values are credentials and must never be shown.
+const SENSITIVE_QUERY_KEY_PATTERNS: &[&str] = &[
+    "key",
+    "api_key",
+    "apikey",
+    "apitoken",
+    "token",
+    "access_token",
+    "accesskey",
+    "auth",
+    "authkey",
+    "secret",
+    "clientsecret",
+    "password",
+    "passwd",
+    "pwd",
+    "sig",
+    "signature",
+    "credential",
+    "jwt",
+    "session",
+    "sessionid",
+    "privatekey",
+    "bearer",
+];
+
+fn is_sensitive_query_key(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if SENSITIVE_QUERY_KEY_PATTERNS.contains(&lower.as_str()) {
+        return true;
+    }
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|segment| !segment.is_empty())
+        .any(|segment| SENSITIVE_QUERY_KEY_PATTERNS.contains(&segment))
+    {
+        return true;
+    }
+    SENSITIVE_QUERY_KEY_PATTERNS.iter().any(|pattern| {
+        lower.len() > pattern.len()
+            && lower.ends_with(pattern)
+            && !lower.as_bytes()[lower.len() - pattern.len() - 1].is_ascii_alphanumeric()
+    })
+}
+
+/// Replaces credentials embedded in a URL with `REDACTED`.
+///
+/// Userinfo is removed entirely and sensitive query parameter values are
+/// replaced. Non-sensitive query parameters and the rest of the URL are
+/// preserved. Input that is not a parseable URL is returned unchanged.
+pub fn redact_url_credentials(raw: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw) else {
+        return raw.to_string();
+    };
+
+    let mut changed = false;
+    let has_username = !parsed.username().is_empty();
+    let has_password = parsed.password().is_some();
+    if has_username && parsed.set_username("REDACTED").is_ok() {
+        changed = true;
+    }
+    if has_password && parsed.set_password(None).is_ok() {
+        changed = true;
+    }
+
+    let pairs = parsed
+        .query_pairs()
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect::<Vec<_>>();
+    if pairs.iter().any(|(key, _)| is_sensitive_query_key(key)) {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (key, value) in &pairs {
+            if is_sensitive_query_key(key) {
+                serializer.append_pair(key, "REDACTED");
+            } else {
+                serializer.append_pair(key, value);
+            }
+        }
+        parsed.set_query(Some(&serializer.finish()));
+        changed = true;
+    }
+
+    if changed {
+        parsed.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Redacts credentials that appear anywhere in a free-form diagnostic string.
+///
+/// Embedded `http(s)://` URLs are passed through [`redact_url_credentials`],
+/// inline `api_key=...`/`token=...`/`password=...` style assignments are
+/// masked, and `Authorization: Bearer ...` tokens are removed.
+pub fn redact_diagnostic_text(input: &str) -> String {
+    let urls = redact_embedded_urls(input);
+    let pairs = redact_inline_secret_pairs(&urls);
+    redact_bearer_tokens(&pairs)
+}
+
+fn find_next_url_start(lower: &str, from: usize) -> Option<usize> {
+    let http = lower[from..].find("http://").map(|offset| from + offset);
+    let https = lower[from..].find("https://").map(|offset| from + offset);
+    match (http, https) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn is_url_terminator(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '`' | ')' | ']' | '}')
+}
+
+fn is_url_trailing_punctuation(ch: char) -> bool {
+    matches!(ch, '.' | ',' | ';' | ':' | '!')
+}
+
+fn redact_embedded_urls(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+    let mut search = 0;
+
+    while let Some(start) = find_next_url_start(&lower, search) {
+        let mut span_end = start;
+        for (offset, ch) in input[start..].char_indices() {
+            if is_url_terminator(ch) {
+                break;
+            }
+            span_end = start + offset + ch.len_utf8();
+        }
+
+        let mut value_end = span_end;
+        while value_end > start {
+            let ch = input[start..value_end]
+                .chars()
+                .next_back()
+                .expect("non-empty slice has a final char");
+            if is_url_trailing_punctuation(ch) {
+                value_end -= ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        output.push_str(&input[cursor..start]);
+        output.push_str(&redact_url_credentials(&input[start..value_end]));
+        output.push_str(&input[value_end..span_end]);
+        cursor = span_end;
+        search = span_end.max(start + 1);
+    }
+
+    output.push_str(&input[cursor..]);
+    output
+}
+
+fn is_credential_value_delimiter(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(
+            byte,
+            b'&' | b';' | b',' | b'"' | b'\'' | b')' | b']' | b'}' | b'<' | b'>' | b'`'
+        )
+}
+
+fn is_key_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+}
+
+fn redact_inline_secret_pairs(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+    let mut index = 0;
+
+    while index < bytes.len() {
+        if bytes[index] != b'=' {
+            index += 1;
+            continue;
+        }
+
+        let mut key_end = index;
+        while key_end > 0 && bytes[key_end - 1].is_ascii_whitespace() {
+            key_end -= 1;
+        }
+        let mut key_start = key_end;
+        while key_start > 0 && is_key_byte(bytes[key_start - 1]) {
+            key_start -= 1;
+        }
+        if key_start == key_end || !is_sensitive_query_key(&input[key_start..key_end]) {
+            index += 1;
+            continue;
+        }
+
+        let mut value_start = index + 1;
+        while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
+            value_start += 1;
+        }
+        if value_start >= bytes.len() || is_credential_value_delimiter(bytes[value_start]) {
+            index += 1;
+            continue;
+        }
+
+        let mut value_end = value_start;
+        while value_end < bytes.len() && !is_credential_value_delimiter(bytes[value_end]) {
+            value_end += 1;
+        }
+
+        output.push_str(&input[cursor..value_start]);
+        output.push_str("REDACTED");
+        cursor = value_end;
+        index = value_end;
+    }
+
+    output.push_str(&input[cursor..]);
+    output
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+    let mut search = 0;
+
+    while let Some(relative) = lower[search..].find("authorization") {
+        let header_start = search + relative;
+        let mut index = header_start + "authorization".len();
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] != b':' {
+            search = header_start + "authorization".len();
+            continue;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if !lower[index..].starts_with("bearer") {
+            search = index;
+            continue;
+        }
+        let mut token_start = index + "bearer".len();
+        if token_start >= bytes.len() || !bytes[token_start].is_ascii_whitespace() {
+            search = token_start;
+            continue;
+        }
+        token_start += 1;
+        if token_start >= bytes.len() || is_credential_value_delimiter(bytes[token_start]) {
+            search = token_start;
+            continue;
+        }
+        let mut token_end = token_start;
+        while token_end < bytes.len() && !is_credential_value_delimiter(bytes[token_end]) {
+            token_end += 1;
+        }
+
+        output.push_str(&input[cursor..token_start]);
+        output.push_str("REDACTED");
+        cursor = token_end;
+        search = token_end;
+    }
+
+    output.push_str(&input[cursor..]);
+    output
+}
+
 pub fn classify_http_status(url: &str, status: u16, elapsed_ms: u128) -> FetchDiagnostic {
     let kind = if (400..500).contains(&status) {
         FetchFailureKind::HttpStatusClientError
@@ -152,10 +427,10 @@ pub fn classify_http_status(url: &str, status: u16, elapsed_ms: u128) -> FetchDi
     FetchDiagnostic {
         phase: FetchFailurePhase::HttpStatus,
         kind,
-        summary: format!("Feed returned HTTP {status}"),
+        summary: redact_diagnostic_text(&format!("Feed returned HTTP {status}")),
         detail: None,
         http_status: Some(status),
-        url: url.to_string(),
+        url: redact_url_credentials(url),
         final_url: None,
         elapsed_ms,
     }
@@ -217,10 +492,10 @@ pub fn classify_transport_error(url: &str, error: &str, elapsed_ms: u128) -> Fet
     FetchDiagnostic {
         phase,
         kind,
-        summary: summary.to_string(),
-        detail: Some(error.to_string()),
+        summary: redact_diagnostic_text(summary),
+        detail: Some(redact_diagnostic_text(error)),
         http_status: None,
-        url: url.to_string(),
+        url: redact_url_credentials(url),
         final_url: None,
         elapsed_ms,
     }
@@ -230,10 +505,10 @@ pub fn classify_body_error(url: &str, error: &str, elapsed_ms: u128) -> FetchDia
     FetchDiagnostic {
         phase: FetchFailurePhase::BodyDownload,
         kind: FetchFailureKind::BodyReadFailed,
-        summary: "Feed response body could not be read".to_string(),
-        detail: Some(error.to_string()),
+        summary: redact_diagnostic_text("Feed response body could not be read"),
+        detail: Some(redact_diagnostic_text(error)),
         http_status: None,
-        url: url.to_string(),
+        url: redact_url_credentials(url),
         final_url: None,
         elapsed_ms,
     }
@@ -266,10 +541,10 @@ pub fn classify_parse_error(
     FetchDiagnostic {
         phase: FetchFailurePhase::FeedParse,
         kind,
-        summary: summary.to_string(),
-        detail: Some(error.to_string()),
+        summary: redact_diagnostic_text(summary),
+        detail: Some(redact_diagnostic_text(error)),
         http_status: None,
-        url: url.to_string(),
+        url: redact_url_credentials(url),
         final_url: None,
         elapsed_ms,
     }
@@ -280,12 +555,27 @@ pub fn classify_anyhow_error(
     error: &anyhow::Error,
     elapsed_ms: u128,
 ) -> FetchDiagnostic {
-    let chain = error
-        .chain()
-        .map(|cause| cause.to_string())
-        .collect::<Vec<_>>()
-        .join(": ");
+    let chain = redact_diagnostic_text(
+        &error
+            .chain()
+            .map(|cause| cause.to_string())
+            .collect::<Vec<_>>()
+            .join(": "),
+    );
     let lower = chain.to_lowercase();
+
+    if lower.contains("rejected by redirect policy") {
+        return FetchDiagnostic {
+            phase: FetchFailurePhase::Redirect,
+            kind: FetchFailureKind::RedirectRefused,
+            summary: redact_diagnostic_text("Feed redirect refused by client redirect policy"),
+            detail: Some(chain),
+            http_status: extract_http_status(&lower),
+            url: redact_url_credentials(url),
+            final_url: None,
+            elapsed_ms,
+        };
+    }
 
     if let Some(status) = extract_http_status(&lower) {
         let mut diagnostic = classify_http_status(url, status, elapsed_ms);
@@ -376,6 +666,22 @@ mod tests {
     }
 
     #[test]
+    fn classify_redirect_refusal() {
+        let error = anyhow::anyhow!(
+            "API feed request failed: API feed request: HTTP redirect (302) rejected by redirect policy"
+        );
+        let diagnostic = classify_anyhow_error("https://example.test/feed", &error, 7);
+
+        assert_eq!(diagnostic.phase, FetchFailurePhase::Redirect);
+        assert_eq!(diagnostic.kind, FetchFailureKind::RedirectRefused);
+        assert_eq!(diagnostic.http_status, Some(302));
+        assert_eq!(
+            diagnostic.summary,
+            "Feed redirect refused by client redirect policy"
+        );
+    }
+
+    #[test]
     fn classify_parse_errors() {
         let rss = classify_parse_error(
             "https://example.test/feed.xml",
@@ -393,5 +699,65 @@ mod tests {
             5,
         );
         assert_eq!(json.kind, FetchFailureKind::InvalidJson);
+    }
+
+    #[test]
+    fn redact_url_credentials_removes_userinfo_and_sensitive_query_values() {
+        let redacted = redact_url_credentials(
+            "http://user:DUMMY_PASSWORD@example.invalid/feed?api_key=DUMMY_KEY&format=json",
+        );
+
+        assert!(
+            !redacted.contains("DUMMY_PASSWORD"),
+            "password leaked: {redacted}"
+        );
+        assert!(
+            !redacted.contains("DUMMY_KEY"),
+            "api key leaked: {redacted}"
+        );
+        assert!(redacted.contains("REDACTED"));
+        assert!(redacted.contains("example.invalid/feed"));
+        assert!(redacted.contains("format=json"));
+    }
+
+    #[test]
+    fn redact_url_credentials_redacts_concatenated_sensitive_keys() {
+        let redacted = redact_url_credentials(
+            "https://example.invalid/feed?authkey=DUMMY_AUTHKEY&apitoken=DUMMY_APITOKEN&sessionid=DUMMY_SESSION&format=json&author=alice&keyword=ransomware",
+        );
+
+        for secret in ["DUMMY_AUTHKEY", "DUMMY_APITOKEN", "DUMMY_SESSION"] {
+            assert!(!redacted.contains(secret), "{secret} leaked: {redacted}");
+        }
+        for benign in ["format=json", "author=alice", "keyword=ransomware"] {
+            assert!(redacted.contains(benign), "{benign} missing: {redacted}");
+        }
+    }
+
+    #[test]
+    fn redact_url_credentials_leaves_clean_urls_untouched() {
+        let clean = "https://example.invalid/feed.xml?format=json";
+        assert_eq!(redact_url_credentials(clean), clean);
+    }
+
+    #[test]
+    fn redact_diagnostic_text_redacts_embedded_credentials() {
+        let raw = "request to http://user:DUMMY_PASSWORD@example.invalid/feed?api_key=DUMMY_KEY&format=json failed: token=DUMMY_TOKEN Authorization: Bearer DUMMY_BEARER";
+        let redacted = redact_diagnostic_text(raw);
+
+        for secret in ["DUMMY_PASSWORD", "DUMMY_KEY", "DUMMY_TOKEN", "DUMMY_BEARER"] {
+            assert!(
+                !redacted.contains(secret),
+                "{secret} leaked in diagnostic: {redacted}"
+            );
+        }
+        assert!(redacted.contains("example.invalid/feed"));
+        assert!(redacted.contains("format=json"));
+    }
+
+    #[test]
+    fn redact_diagnostic_text_ignores_benign_assignments() {
+        let raw = "format=json monkey=banana";
+        assert_eq!(redact_diagnostic_text(raw), raw);
     }
 }

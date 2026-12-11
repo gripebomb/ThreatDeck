@@ -149,6 +149,7 @@ CREATE TABLE IF NOT EXISTS enrichment_jobs (
     attempt_count INTEGER NOT NULL DEFAULT 0,
     next_attempt_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     last_attempt_at TIMESTAMP,
+    lease_expires_at TIMESTAMP,
     error_message TEXT,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -179,6 +180,15 @@ CREATE TABLE IF NOT EXISTS enrichment_results (
 );
 CREATE INDEX IF NOT EXISTS idx_enrichment_results_indicator ON enrichment_results(indicator_id, fetched_at DESC);
 CREATE INDEX IF NOT EXISTS idx_enrichment_results_provider ON enrichment_results(provider_id);
+
+CREATE TABLE IF NOT EXISTS enrichment_provider_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider_id INTEGER NOT NULL,
+    requested_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(provider_id) REFERENCES enrichment_providers(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_enrichment_provider_requests_window
+    ON enrichment_provider_requests(provider_id, requested_at);
 
 CREATE TABLE IF NOT EXISTS feed_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

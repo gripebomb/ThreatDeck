@@ -4,7 +4,12 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sentinel_ioc::{ExtractedIndicator, IndicatorType};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use crate::feed::diagnostics::{redact_diagnostic_text, redact_url_credentials};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use crate::types::*;
 
@@ -69,6 +74,15 @@ fn indicator_type_from_db(value: &str) -> IndicatorType {
 /// Maximum bound parameters SQLite will accept in a single statement.
 /// The default `SQLITE_MAX_VARIABLE_NUMBER` is 999; we keep a safe margin.
 const SQLITE_MAX_PARAMS: usize = 900;
+
+/// Default lease duration (in seconds) granted when claiming an enrichment
+/// job. A job whose lease expires while still `running` can be reclaimed by a
+/// healthy worker (see `claim_next_enrichment_jobs_with_lease`).
+const DEFAULT_ENRICHMENT_LEASE_SECS: i64 = 300;
+
+/// Maximum number of times a claimed enrichment job may be recovered from an
+/// expired lease before it is transitioned to `failed`.
+const MAX_ENRICHMENT_ATTEMPTS: i64 = 5;
 
 /// Compute a safe chunk size for bulk statements given the number of bound
 /// parameters per row, capped at SQLite's variable limit.
@@ -140,18 +154,52 @@ fn feed_item_hash(feed: &Feed, item: &FetchedFeedItem) -> String {
     hex::encode(hasher.finalize())
 }
 
+#[cfg(unix)]
+fn set_file_private_mode(path: &Path) -> Result<()> {
+    if path.exists() {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("securing database file {}", path.display()))?;
+    }
+    Ok(())
+}
+
 impl Db {
     #[cfg(test)]
     pub fn new_in_memory_for_tests() -> Self {
-        Self {
-            conn: Connection::open_in_memory().unwrap(),
-        }
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA busy_timeout = 5000;").unwrap();
+        Self { conn }
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            // Create missing parent directories recursively as `0o700`; an
+            // existing directory's mode is left untouched.
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                crate::config::create_dir_all_private(parent)?;
+            }
+        }
+
         let conn = Connection::open(path)
             .with_context(|| format!("opening database at {}", path.display()))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout = 5000;",
+        )?;
+
+        // Keep the database and its WAL sidecars private. SQLite creates
+        // `-wal`/`-shm` files with the main database file's permissions, so
+        // chmodding the database before any write is enough for fresh
+        // sidecars; any sidecars that already exist are fixed up directly.
+        #[cfg(unix)]
+        {
+            set_file_private_mode(path)?;
+            let wal_path = PathBuf::from(format!("{}-wal", path.display()));
+            let shm_path = PathBuf::from(format!("{}-shm", path.display()));
+            set_file_private_mode(&wal_path)?;
+            set_file_private_mode(&shm_path)?;
+        }
+
         Ok(Self { conn })
     }
 
@@ -159,6 +207,7 @@ impl Db {
         self.conn.execute_batch(include_str!("schema.sql"))?;
         let first_run = self.is_first_run_database()?;
         self.apply_catalog_updates()?;
+        self.apply_enrichment_lease_migration()?;
         self.ensure_builtin_enrichment_providers()?;
         if first_run {
             self.conn.execute_batch(include_str!("seed.sql"))?;
@@ -291,6 +340,44 @@ impl Db {
              ON feed_fetch_attempts(feed_id, attempted_at DESC)",
             [],
         )?;
+        // Idempotent enrichment rate-limit ledger (global, DB-persisted minute
+        // window shared across workers and connections).
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS enrichment_provider_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider_id INTEGER NOT NULL,
+                requested_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(provider_id) REFERENCES enrichment_providers(id) ON DELETE CASCADE
+            )",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_enrichment_provider_requests_window
+             ON enrichment_provider_requests(provider_id, requested_at)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Add `lease_expires_at` to `enrichment_jobs` for databases created
+    /// before the lease-recovery work. SQLite does not support
+    /// `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, so probe `PRAGMA
+    /// table_info` first and only alter when the column is absent.
+    fn apply_enrichment_lease_migration(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(enrichment_jobs)")?;
+        let has_lease_column = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|name| name == "lease_expires_at");
+        drop(stmt);
+
+        if !has_lease_column {
+            self.conn.execute(
+                "ALTER TABLE enrichment_jobs ADD COLUMN lease_expires_at TIMESTAMP",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -620,9 +707,10 @@ impl Db {
             return Ok(Vec::new());
         }
 
-        let mut new_items: Vec<NewFeedItem> = Vec::with_capacity(result.items.len());
-        for item in &result.items {
-            new_items.push(NewFeedItem {
+        let new_items: Vec<NewFeedItem> = result
+            .items
+            .iter()
+            .map(|item| NewFeedItem {
                 feed_id: feed.id,
                 title: item
                     .title
@@ -636,111 +724,53 @@ impl Db {
                 published_at: item.date,
                 content_hash: feed_item_hash(feed, item),
                 metadata_json: item.raw_json.clone(),
-            });
-        }
+            })
+            .collect();
 
-        // Resolve existing IDs in batched queries.
-        let mut existing_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
-        for chunk in chunks_for_columns(&new_items, 1) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT id FROM feed_items WHERE content_hash IN ({})",
-                placeholders
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-
-            // `INSERT OR IGNORE` keeps existing rows unchanged, including
-            // `updated_at`. This is intentional: feed items are immutable once
-            // first stored; any material change is reflected in `content_hash`
-            // and therefore creates a new row.
-            let params: Vec<&dyn rusqlite::ToSql> = chunk
-                .iter()
-                .map(|item| &item.content_hash as &dyn rusqlite::ToSql)
-                .collect();
-            let rows = stmt.query_map(&*params, |row| row.get::<usize, i64>(0))?;
-            existing_ids.extend(rows.collect::<Result<Vec<_>, _>>()?);
-        }
-        // Bulk insert new items in chunks.
-        if existing_ids.len() < new_items.len() {
-            for chunk in chunks_for_columns(&new_items, 9) {
-                let mut insert_sql = String::from(
-                    "INSERT OR IGNORE INTO feed_items
-                     (feed_id, title, url, author, summary, content, published_at, content_hash, metadata_json)
-                     VALUES ",
-                );
-                let placeholders: Vec<String> = (0..chunk.len())
-                    .map(|i| {
-                        let base = i * 9;
-                        format!(
-                            "(?{},?{},?{},?{},?{},?{},?{},?{},?{})",
-                            base + 1,
-                            base + 2,
-                            base + 3,
-                            base + 4,
-                            base + 5,
-                            base + 6,
-                            base + 7,
-                            base + 8,
-                            base + 9
-                        )
-                    })
-                    .collect();
-                insert_sql.push_str(&placeholders.join(", "));
-
-                let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(chunk.len() * 9);
-                for item in chunk {
-                    params.push(Box::new(item.feed_id));
-                    params.push(Box::new(item.title.clone()));
-                    params.push(Box::new(item.url.clone()));
-                    params.push(Box::new(item.author.clone()));
-                    params.push(Box::new(item.summary.clone()));
-                    params.push(Box::new(item.content.clone()));
-                    params.push(Box::new(item.published_at.map(|dt| dt.to_rfc3339())));
-                    params.push(Box::new(item.content_hash.clone()));
-                    params.push(Box::new(item.metadata_json.clone()));
-                }
-                let param_refs: Vec<&dyn rusqlite::ToSql> =
-                    params.iter().map(|p| p.as_ref()).collect();
-                self.conn.execute(&insert_sql, &*param_refs)?;
-            }
-        }
-
-        // Resolve final IDs in batched queries.
-        let mut id_by_hash: std::collections::HashMap<String, i64> =
-            std::collections::HashMap::new();
-        for chunk in chunks_for_columns(&new_items, 1) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT id, content_hash FROM feed_items WHERE content_hash IN ({})",
-                placeholders
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let params: Vec<&dyn rusqlite::ToSql> = chunk
-                .iter()
-                .map(|item| &item.content_hash as &dyn rusqlite::ToSql)
-                .collect();
-            let rows = stmt.query_map(&*params, |row| {
-                let id: i64 = row.get(0)?;
-                let hash: String = row.get(1)?;
-                Ok((hash, id))
-            })?;
-            id_by_hash.extend(rows.collect::<Result<Vec<_>, _>>()?);
-        }
+        // Insert each item one at a time inside a write transaction. The
+        // `inserted` flag reflects the *actual* outcome of `INSERT OR IGNORE`
+        // (changed row count), not a pre-insert snapshot, so concurrent
+        // writers agree on exactly one insertion per unique `content_hash`.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .with_context(|| "starting feed item store transaction")?;
 
         let mut stored_items = Vec::with_capacity(new_items.len());
         for item in &new_items {
-            let id = id_by_hash
-                .get(&item.content_hash)
-                .copied()
-                .ok_or_else(|| anyhow::anyhow!("feed item id missing after upsert"))?;
-            let inserted = !existing_ids.contains(&id);
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO feed_items
+                 (feed_id, title, url, author, summary, content, published_at, content_hash, metadata_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    item.feed_id,
+                    item.title,
+                    item.url,
+                    item.author,
+                    item.summary,
+                    item.content,
+                    item.published_at.map(|dt| dt.to_rfc3339()),
+                    item.content_hash,
+                    item.metadata_json,
+                ],
+            )?;
+
+            let (id, inserted) = if changed == 1 {
+                (tx.last_insert_rowid(), true)
+            } else {
+                let id = tx.query_row(
+                    "SELECT id FROM feed_items WHERE content_hash = ?1",
+                    [&item.content_hash],
+                    |row| row.get(0),
+                )?;
+                (id, false)
+            };
+
             stored_items.push(StoredFeedItem { id, inserted });
         }
 
+        tx.commit()?;
         Ok(stored_items)
     }
 
@@ -750,6 +780,12 @@ impl Db {
         attempt: &crate::feed::diagnostics::FetchAttempt,
     ) -> Result<i64> {
         let diagnostic = attempt.diagnostic.as_ref();
+        let url = redact_url_credentials(&attempt.url);
+        let final_url = attempt.final_url.as_deref().map(redact_url_credentials);
+        let summary = diagnostic.map(|d| redact_diagnostic_text(&d.summary));
+        let detail = diagnostic
+            .and_then(|d| d.detail.as_deref())
+            .map(redact_diagnostic_text);
         self.conn.execute(
             "INSERT INTO feed_fetch_attempts
              (feed_id, success, url, final_url, http_status, elapsed_ms,
@@ -758,14 +794,14 @@ impl Db {
             params![
                 feed_id,
                 attempt.success as i64,
-                attempt.url,
-                attempt.final_url,
+                url,
+                final_url,
                 attempt.http_status.map(|status| status as i64),
                 attempt.elapsed_ms as i64,
                 diagnostic.map(|d| d.phase.label()),
                 diagnostic.map(|d| d.kind.label()),
-                diagnostic.map(|d| d.summary.as_str()),
-                diagnostic.and_then(|d| d.detail.as_deref()),
+                summary,
+                detail,
                 attempt.items_seen.map(|value| value as i64),
                 attempt.items_new.map(|value| value as i64),
             ],
@@ -798,6 +834,7 @@ impl Db {
     ) -> Result<i64> {
         let attempt_id = self.record_feed_fetch_attempt(feed_id, attempt)?;
         let diagnostic = attempt.diagnostic.as_ref();
+        let last_error = diagnostic.map(|d| redact_diagnostic_text(&d.summary));
 
         if attempt.success {
             self.conn.execute(
@@ -825,7 +862,7 @@ impl Db {
                     last_fetch_failed_at = CURRENT_TIMESTAMP
                  WHERE id = ?5",
                 params![
-                    diagnostic.map(|d| d.summary.as_str()),
+                    last_error,
                     diagnostic.map(|d| d.phase.label()),
                     diagnostic.map(|d| d.kind.label()),
                     attempt.http_status.map(|status| status as i64),
@@ -1056,14 +1093,61 @@ impl Db {
 
     pub fn create_alert(&self, alert: &AlertCreate) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO alerts (feed_id, keyword_id, title, content_snippet, criticality, content_hash, metadata_json, status, disposition)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'New', 'Unknown')",
+            "INSERT INTO alerts (feed_id, keyword_id, title, content_snippet, criticality, content_hash, metadata_json, status, disposition, detected_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'New', 'Unknown', ?8)",
             params![
                 alert.feed_id, alert.keyword_id, alert.title, alert.content_snippet,
-                format!("{:?}", alert.criticality), alert.content_hash, alert.metadata_json
+                format!("{:?}", alert.criticality), alert.content_hash, alert.metadata_json,
+                Utc::now().to_rfc3339()
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Atomically insert `alert` unless an alert with the same `content_hash`
+    /// was detected within `dedup_window`. Runs inside a `BEGIN IMMEDIATE`
+    /// transaction so concurrent callers cannot both observe "no duplicate"
+    /// and then both insert (check-then-insert race).
+    pub fn create_alert_if_not_duplicate(
+        &self,
+        alert: &AlertCreate,
+        dedup_window: Duration,
+    ) -> Result<Option<i64>> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .with_context(|| "starting alert dedup transaction")?;
+        let since = (Utc::now() - dedup_window).to_rfc3339();
+
+        let duplicate = tx
+            .query_row(
+                "SELECT 1 FROM alerts
+                 WHERE content_hash = ?1 AND julianday(detected_at) > julianday(?2)
+                 LIMIT 1",
+                params![alert.content_hash, since],
+                |_row| Ok(()),
+            )
+            .optional()?
+            .is_some();
+
+        if duplicate {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        tx.execute(
+            "INSERT INTO alerts (feed_id, keyword_id, title, content_snippet, criticality, content_hash, metadata_json, status, disposition, detected_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'New', 'Unknown', ?8)",
+            params![
+                alert.feed_id, alert.keyword_id, alert.title, alert.content_snippet,
+                format!("{:?}", alert.criticality), alert.content_hash, alert.metadata_json,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(Some(id))
     }
 
     pub fn get_alert(&self, id: i64) -> Result<Option<Alert>> {
@@ -1152,7 +1236,7 @@ impl Db {
              FROM alerts a
              JOIN feeds f ON a.feed_id = f.id
              JOIN keywords k ON a.keyword_id = k.id
-             {} ORDER BY a.detected_at DESC LIMIT ?{}",
+             {} ORDER BY julianday(a.detected_at) DESC, a.id DESC LIMIT ?{}",
             where_clause, limit_idx
         );
 
@@ -1200,7 +1284,7 @@ impl Db {
 
     pub fn delete_old_alerts(&self, before: DateTime<Utc>) -> Result<u64> {
         let count = self.conn.execute(
-            "DELETE FROM alerts WHERE detected_at < ?1",
+            "DELETE FROM alerts WHERE julianday(detected_at) < julianday(?1)",
             [before.to_rfc3339()],
         )?;
         Ok(count as u64)
@@ -1208,11 +1292,76 @@ impl Db {
 
     pub fn count_old_alerts(&self, before: DateTime<Utc>) -> Result<u64> {
         let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM alerts WHERE detected_at < ?1",
+            "SELECT COUNT(*) FROM alerts WHERE julianday(detected_at) < julianday(?1)",
             [before.to_rfc3339()],
             |row| row.get(0),
         )?;
         Ok(count as u64)
+    }
+
+    /// Delete ingested data older than `cutoff` along with alert cleanup: feed
+    /// items, fetch attempts, enrichment results, and the rate-limit
+    /// bookkeeping rows. Everything runs in a single `BEGIN IMMEDIATE`
+    /// transaction and the per-table deleted row counts are returned.
+    pub fn prune_old_ingestion_data(&self, cutoff: DateTime<Utc>) -> Result<IngestionPruneSummary> {
+        let cutoff_value = cutoff.to_rfc3339();
+        // Rate-limit rows are high-volume and ephemeral; keep at least the
+        // trailing hour regardless of how old the requested cutoff is.
+        let rate_limit_cutoff = cutoff.max(Utc::now() - Duration::hours(1)).to_rfc3339();
+
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .with_context(|| "starting ingestion prune transaction")?;
+
+        // Keep feed items that are still referenced by a recent indicator
+        // occurrence; deleting them would cascade away that occurrence.
+        let feed_items_deleted = tx.execute(
+            "DELETE FROM feed_items
+             WHERE julianday(fetched_at) < julianday(?1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM indicator_occurrences io
+                   WHERE io.content_item_id = feed_items.id
+                     AND julianday(io.detected_at) >= julianday(?1)
+               )",
+            [&cutoff_value],
+        )?;
+        let fetch_attempts_deleted = tx.execute(
+            "DELETE FROM feed_fetch_attempts WHERE julianday(attempted_at) < julianday(?1)",
+            [&cutoff_value],
+        )?;
+        let enrichment_results_deleted = tx.execute(
+            "DELETE FROM enrichment_results
+             WHERE (expires_at IS NOT NULL AND julianday(expires_at) < julianday(?1))
+                OR julianday(fetched_at) < julianday(?1)",
+            [&cutoff_value],
+        )?;
+        let rate_limit_entries_deleted = tx.execute(
+            "DELETE FROM enrichment_provider_requests
+             WHERE julianday(requested_at) < julianday(?1)",
+            [&rate_limit_cutoff],
+        )?;
+
+        tx.commit()?;
+
+        Ok(IngestionPruneSummary {
+            feed_items_deleted,
+            fetch_attempts_deleted,
+            enrichment_results_deleted,
+            rate_limit_entries_deleted,
+        })
+    }
+
+    /// Prune ingested data older than `days` (clamped to at least one day).
+    ///
+    /// Returns an error instead of panicking when the requested window falls
+    /// outside the representable date range.
+    pub fn prune_ingestion_older_than_days(&self, days: i64) -> Result<IngestionPruneSummary> {
+        let clamped_days = days.max(1);
+        let delta = Duration::try_days(clamped_days)
+            .ok_or_else(|| anyhow::anyhow!("retention window out of range: {} days", days))?;
+        let cutoff = Utc::now()
+            .checked_sub_signed(delta)
+            .ok_or_else(|| anyhow::anyhow!("retention window out of range: {} days", days))?;
+        self.prune_old_ingestion_data(cutoff)
     }
 
     pub fn get_alert_count(&self) -> Result<i64> {
@@ -1237,9 +1386,11 @@ impl Db {
 
     pub fn alert_exists_by_hash_window(&self, hash: &str, window: Duration) -> Result<bool> {
         let since = (Utc::now() - window).to_rfc3339();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT 1 FROM alerts WHERE content_hash = ?1 AND detected_at > ?2 LIMIT 1")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT 1 FROM alerts
+             WHERE content_hash = ?1 AND julianday(detected_at) > julianday(?2)
+             LIMIT 1",
+        )?;
         let exists = stmt
             .query_row(params![hash, since], |_row| Ok(()))
             .optional()?
@@ -1276,7 +1427,7 @@ impl Db {
             .to_string();
         let mut stmt = self.conn.prepare(
             "SELECT DATE(detected_at) as day, COUNT(*) as cnt FROM alerts
-             WHERE detected_at > ?1 GROUP BY day ORDER BY day",
+             WHERE julianday(detected_at) >= julianday(?1) GROUP BY day ORDER BY day",
         )?;
         let rows = stmt.query_map([since], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
@@ -1303,7 +1454,7 @@ impl Db {
             criticality: Criticality::from(criticality_str.as_str()),
             read: row.get::<_, i64>(6)? != 0,
             content_hash: row.get(7)?,
-            detected_at: parse_ts(&detected_str).unwrap_or_else(Utc::now),
+            detected_at: parse_db_datetime(&detected_str).unwrap_or_else(Utc::now),
             metadata_json: row.get(9)?,
             status: AlertStatus::from(status_str.as_str()),
             disposition: AlertDisposition::from(disposition_str.as_str()),
@@ -1977,7 +2128,7 @@ impl Db {
                     start_offset, end_offset, surrounding_text, detected_at
              FROM indicator_occurrences
              WHERE indicator_id = ?1
-             ORDER BY detected_at DESC, id DESC",
+             ORDER BY julianday(detected_at) DESC, id DESC",
         )?;
         let rows = stmt.query_map([indicator_id], Self::row_to_indicator_occurrence)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -2257,7 +2408,7 @@ impl Db {
                  WHERE r.indicator_id = tmp_enrichment_candidates.indicator_id
                    AND r.provider_id = tmp_enrichment_candidates.provider_id
                    AND r.status = 'succeeded'
-                   AND (r.expires_at IS NULL OR r.expires_at > CURRENT_TIMESTAMP)
+                   AND (r.expires_at IS NULL OR julianday(r.expires_at) > julianday('now'))
              )",
             [],
         )?;
@@ -2312,7 +2463,7 @@ impl Db {
                  WHERE indicator_id = ?1
                    AND provider_id = ?2
                    AND status = 'succeeded'
-                   AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
+                   AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
                  LIMIT 1",
                 params![indicator_id, provider_id],
                 |_row| Ok(()),
@@ -2323,30 +2474,104 @@ impl Db {
     }
 
     pub fn claim_next_enrichment_jobs(&self, limit: i64) -> Result<Vec<EnrichmentJobRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id FROM enrichment_jobs
-             WHERE status IN ('pending', 'retrying', 'rate_limited') AND next_attempt_at <= CURRENT_TIMESTAMP
-             ORDER BY priority ASC, created_at ASC
-             LIMIT ?1",
-        )?;
-        let job_ids = stmt
-            .query_map([limit], |row| row.get::<_, i64>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
+        self.claim_next_enrichment_jobs_with_lease(
+            limit,
+            Duration::seconds(DEFAULT_ENRICHMENT_LEASE_SECS),
+        )
+    }
 
-        for job_id in &job_ids {
-            self.conn.execute(
-                "UPDATE enrichment_jobs SET
-                    status = 'running',
-                    last_attempt_at = CURRENT_TIMESTAMP,
-                    updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ?1",
-                [job_id],
+    /// Claim up to `limit` eligible enrichment jobs, atomically transitioning
+    /// each to `running` and granting a lease of `lease_duration`.
+    ///
+    /// The whole claim runs inside a `BEGIN IMMEDIATE` transaction so two
+    /// concurrent workers cannot claim the same job (the per-row conditional
+    /// `UPDATE` re-checks the same eligibility predicate and only returns the
+    /// row when it still matched). Jobs that were `running` but whose lease
+    /// expired are recovered (attempt count incremented); once a job exceeds
+    /// `MAX_ENRICHMENT_ATTEMPTS` its expired lease is transitioned to `failed`.
+    pub fn claim_next_enrichment_jobs_with_lease(
+        &self,
+        limit: i64,
+        lease_duration: Duration,
+    ) -> Result<Vec<EnrichmentJobRecord>> {
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let lease_expires_at = (now_dt + lease_duration).to_rfc3339();
+        let max_attempts = MAX_ENRICHMENT_ATTEMPTS;
+
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .with_context(|| "starting enrichment claim transaction")?;
+
+        // Fail `running` jobs whose lease expired and which have already used
+        // all of their recovery attempts.
+        tx.execute(
+            "UPDATE enrichment_jobs
+             SET status = 'failed',
+                 error_message = 'enrichment job exceeded max lease recovery attempts',
+                 lease_expires_at = NULL,
+                 updated_at = ?1
+             WHERE status = 'running'
+               AND (lease_expires_at IS NULL OR julianday(lease_expires_at) <= julianday(?1))
+               AND attempt_count >= ?2",
+            params![now, max_attempts],
+        )?;
+
+        let job_select = "
+            SELECT j.id
+            FROM enrichment_jobs j
+            JOIN enrichment_providers p ON p.id = j.provider_id
+            WHERE p.enabled = 1
+              AND (
+                  (j.status IN ('pending', 'retrying', 'rate_limited')
+                   AND julianday(j.next_attempt_at) <= julianday(?1))
+                  OR
+                  (j.status = 'running'
+                   AND (j.lease_expires_at IS NULL OR julianday(j.lease_expires_at) <= julianday(?1))
+                   AND j.attempt_count < ?2)
+              )
+           ORDER BY j.priority ASC, julianday(j.next_attempt_at) ASC, j.id ASC
+            LIMIT ?3";
+        let mut select_stmt = tx.prepare(job_select)?;
+        let candidates: Vec<i64> = select_stmt
+            .query_map(params![now, max_attempts, limit], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(select_stmt);
+
+        let mut claimed_ids = Vec::with_capacity(candidates.len());
+        for job_id in candidates {
+            // Conditional update re-validates eligibility under the same
+            // predicate; `changed == 1` proves this worker actually won the
+            // claim rather than observing a stale candidate.
+            let changed = tx.execute(
+                "UPDATE enrichment_jobs
+                 SET status = 'running',
+                     attempt_count = attempt_count + 1,
+                     last_attempt_at = ?1,
+                     lease_expires_at = ?2,
+                     updated_at = ?1
+                 WHERE id = ?3
+                   AND (
+                       (status IN ('pending', 'retrying', 'rate_limited')
+                        AND julianday(next_attempt_at) <= julianday(?1))
+                       OR
+                       (status = 'running'
+                        AND (lease_expires_at IS NULL OR julianday(lease_expires_at) <= julianday(?1))
+                        AND attempt_count < ?4)
+                   )",
+                params![now, lease_expires_at, job_id, max_attempts],
             )?;
+            if changed == 1 {
+                claimed_ids.push(job_id);
+            }
         }
 
-        let mut claimed = Vec::with_capacity(job_ids.len());
-        for job_id in job_ids {
+        tx.commit()?;
+
+        let mut claimed = Vec::with_capacity(claimed_ids.len());
+        for job_id in claimed_ids {
             if let Some(job) = self.get_enrichment_job(job_id)? {
                 claimed.push(job);
             }
@@ -2359,6 +2584,7 @@ impl Db {
             "UPDATE enrichment_jobs SET
                 status = 'succeeded',
                 error_message = NULL,
+                lease_expires_at = NULL,
                 updated_at = CURRENT_TIMESTAMP
              WHERE id = ?1",
             [job_id],
@@ -2381,9 +2607,10 @@ impl Db {
         let sql = format!(
             "UPDATE enrichment_jobs SET
                 status = ?1,
-                attempt_count = attempt_count + 1,
+                attempt_count = MAX(attempt_count, 1),
                 next_attempt_at = {next_attempt},
                 error_message = ?2,
+                lease_expires_at = NULL,
                 updated_at = CURRENT_TIMESTAMP
              WHERE id = ?3"
         );
@@ -2396,13 +2623,64 @@ impl Db {
         self.conn.execute(
             "UPDATE enrichment_jobs SET
                 status = 'rate_limited',
+                attempt_count = MAX(0, attempt_count - 1),
                 next_attempt_at = datetime(CURRENT_TIMESTAMP, '+1 minutes'),
                 error_message = ?1,
+                lease_expires_at = NULL,
                 updated_at = CURRENT_TIMESTAMP
              WHERE id = ?2",
             params![error_message, job_id],
         )?;
         Ok(())
+    }
+
+    /// Atomically reserve one request slot for `provider_id` against its
+    /// configured per-minute limit.
+    ///
+    /// The reservation is backed by the `enrichment_provider_requests` table
+    /// inside a `BEGIN IMMEDIATE` transaction, so distinct database
+    /// connections contending for the same provider serialize on the write
+    /// lock and observe each other's slots. Returns `false` when the provider
+    /// has no remaining capacity in the trailing 60-second window (or when the
+    /// limit is zero), `true` when a slot was reserved.
+    pub fn try_acquire_enrichment_rate_limit(
+        &self,
+        provider_id: i64,
+        limit_per_minute: u32,
+    ) -> Result<bool> {
+        if limit_per_minute == 0 {
+            return Ok(false);
+        }
+
+        let now = Utc::now();
+        let window_start = (now - Duration::seconds(60)).to_rfc3339();
+
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .with_context(|| "starting enrichment rate-limit transaction")?;
+
+        tx.execute(
+            "DELETE FROM enrichment_provider_requests
+             WHERE provider_id = ?1 AND julianday(requested_at) <= julianday(?2)",
+            params![provider_id, window_start],
+        )?;
+
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM enrichment_provider_requests WHERE provider_id = ?1",
+            [provider_id],
+            |row| row.get(0),
+        )?;
+
+        if count >= i64::from(limit_per_minute) {
+            tx.commit()?;
+            return Ok(false);
+        }
+
+        tx.execute(
+            "INSERT INTO enrichment_provider_requests (provider_id, requested_at) VALUES (?1, ?2)",
+            params![provider_id, now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn store_enrichment_result(
@@ -2459,9 +2737,13 @@ impl Db {
                 SELECT provider_id, MAX(fetched_at) AS fetched_at
                 FROM enrichment_results
                 WHERE indicator_id = ?1
+                  AND status = 'succeeded'
+                  AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
                 GROUP BY provider_id
              ) latest ON latest.provider_id = er.provider_id AND latest.fetched_at = er.fetched_at
              WHERE er.indicator_id = ?1
+               AND er.status = 'succeeded'
+               AND (er.expires_at IS NULL OR julianday(er.expires_at) > julianday('now'))
              ORDER BY er.fetched_at DESC",
         )?;
         let rows = stmt.query_map([indicator_id], Self::row_to_enrichment_result)?;
@@ -2488,12 +2770,16 @@ impl Db {
                 SELECT indicator_id, provider_id, MAX(fetched_at) AS fetched_at
                 FROM enrichment_results
                 WHERE indicator_id IN ({placeholders})
+                  AND status = 'succeeded'
+                  AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
                 GROUP BY indicator_id, provider_id
              ) latest
                ON latest.indicator_id = er.indicator_id
               AND latest.provider_id = er.provider_id
               AND latest.fetched_at = er.fetched_at
              WHERE er.indicator_id IN ({placeholders})
+               AND er.status = 'succeeded'
+               AND (er.expires_at IS NULL OR julianday(er.expires_at) > julianday('now'))
              ORDER BY er.indicator_id, er.fetched_at DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -2982,11 +3268,22 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier};
 
     fn memory_db() -> Db {
         Db {
             conn: Connection::open_in_memory().unwrap(),
         }
+    }
+
+    fn temp_db_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("threatdeck-{}-{}.db", name, std::process::id()))
+    }
+
+    fn remove_db_files(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 
     fn create_diagnostic_test_feed(db: &Db) -> i64 {
@@ -3129,6 +3426,117 @@ mod tests {
         assert_eq!(feed.last_failure_kind.as_deref(), Some("HTTP client error"));
         assert_eq!(feed.last_http_status, Some(404));
         assert!(feed.last_fetch_failed_at.is_some());
+    }
+
+    #[test]
+    fn fetch_attempt_redacts_url_and_diagnostic_secrets_before_storage() {
+        use crate::feed::diagnostics::{
+            FetchAttempt, FetchDiagnostic, FetchFailureKind, FetchFailurePhase,
+        };
+
+        let db = Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+        let feed_id = create_diagnostic_test_feed(&db);
+
+        let secret_url =
+            "http://user:DUMMY_PASSWORD@example.invalid/feed?api_key=DUMMY_KEY&format=json";
+        let secret_final_url =
+            "https://user:FINAL_PASSWORD@example.invalid/landing?token=FINAL_TOKEN";
+
+        let attempt = FetchAttempt {
+            id: None,
+            feed_id: Some(feed_id),
+            attempted_at: None,
+            success: false,
+            url: secret_url.into(),
+            final_url: Some(secret_final_url.into()),
+            http_status: Some(401),
+            elapsed_ms: 30,
+            diagnostic: Some(FetchDiagnostic {
+                phase: FetchFailurePhase::HttpStatus,
+                kind: FetchFailureKind::HttpStatusClientError,
+                summary: "Feed returned HTTP 401 (api_key=SUMMARY_SECRET)".into(),
+                detail: Some(
+                    "connect to https://user:DETAIL_PASS@example.invalid/feed?password=DETAIL_PW failed"
+                        .into(),
+                ),
+                http_status: Some(401),
+                url: secret_url.into(),
+                final_url: None,
+                elapsed_ms: 30,
+            }),
+            items_seen: None,
+            items_new: None,
+        };
+
+        db.record_feed_fetch_attempt(feed_id, &attempt).unwrap();
+
+        let attempts = db.list_feed_fetch_attempts(feed_id, 10).unwrap();
+        assert_eq!(attempts.len(), 1);
+        let stored = &attempts[0];
+
+        // URL credentials and sensitive query values are redacted while the
+        // rest of the URL (host/path and non-sensitive params) survives.
+        assert!(!stored.url.contains("DUMMY_PASSWORD"));
+        assert!(!stored.url.contains("DUMMY_KEY"));
+        assert!(stored.url.contains("example.invalid/feed"));
+        assert!(stored.url.contains("format=json"));
+
+        let stored_final_url = stored.final_url.as_deref().unwrap_or_default();
+        assert!(!stored_final_url.contains("FINAL_PASSWORD"));
+        assert!(!stored_final_url.contains("FINAL_TOKEN"));
+
+        let diagnostic = stored.diagnostic.as_ref().unwrap();
+        assert!(!diagnostic.summary.contains("SUMMARY_SECRET"));
+        assert!(diagnostic.summary.contains("REDACTED"));
+        let detail = diagnostic.detail.as_deref().unwrap_or_default();
+        assert!(!detail.contains("DETAIL_PASS"));
+        assert!(!detail.contains("DETAIL_PW"));
+    }
+
+    #[test]
+    fn fetch_outcome_redacts_last_error_summary() {
+        use crate::feed::diagnostics::{
+            FetchAttempt, FetchDiagnostic, FetchFailureKind, FetchFailurePhase,
+        };
+
+        let db = Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+        let feed_id = create_diagnostic_test_feed(&db);
+
+        let attempt = FetchAttempt {
+            id: None,
+            feed_id: Some(feed_id),
+            attempted_at: None,
+            success: false,
+            url: "https://user:OUTCOME_PW@example.invalid/feed".into(),
+            final_url: None,
+            http_status: Some(500),
+            elapsed_ms: 15,
+            diagnostic: Some(FetchDiagnostic {
+                phase: FetchFailurePhase::HttpStatus,
+                kind: FetchFailureKind::HttpStatusServerError,
+                summary:
+                    "fetch failed https://user:OUTCOME_PW@example.invalid/feed?token=OUTCOME_TOKEN"
+                        .into(),
+                detail: None,
+                http_status: Some(500),
+                url: "https://user:OUTCOME_PW@example.invalid/feed".into(),
+                final_url: None,
+                elapsed_ms: 15,
+            }),
+            items_seen: None,
+            items_new: None,
+        };
+
+        db.record_feed_fetch_outcome(feed_id, &attempt, None)
+            .unwrap();
+
+        let feed = db.get_feed(feed_id).unwrap().unwrap();
+        let last_error = feed.last_error.as_deref().unwrap_or_default();
+        assert!(!last_error.contains("OUTCOME_PW"));
+        assert!(!last_error.contains("OUTCOME_TOKEN"));
+        assert!(last_error.contains("REDACTED"));
     }
 
     #[test]
@@ -3798,6 +4206,7 @@ mod tests {
             .unwrap();
         let claimed = db.claim_next_enrichment_jobs(1).unwrap();
         assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].attempt_count, 1);
 
         db.mark_enrichment_job_failed(job_id, "temporary failure", true)
             .unwrap();
@@ -3806,6 +4215,8 @@ mod tests {
 
         let job = db.get_enrichment_job(job_id).unwrap().unwrap();
         assert_eq!(job.status, "retrying");
+        // The claim already counted the attempt; the failure transition must
+        // not double-count it.
         assert_eq!(job.attempt_count, 1);
         assert_eq!(job.error_message.as_deref(), Some("temporary failure"));
     }
@@ -4494,6 +4905,743 @@ mod tests {
             .unwrap();
         assert_eq!(limited.len(), 1);
     }
+
+    #[test]
+    fn list_alerts_orders_mixed_timestamp_formats_chronologically() {
+        let db = memory_db();
+        db.init_schema().unwrap();
+        db.conn.execute("DELETE FROM alerts", []).unwrap();
+
+        let feed_id = db
+            .create_feed(&FeedCreate {
+                name: "Ordering".into(),
+                url: "https://ordering.example.test/feed.xml".into(),
+                feed_type: FeedType::Rss,
+                enabled: true,
+                interval_secs: 300,
+                ..FeedCreate::default()
+            })
+            .unwrap();
+        let keyword_id = db
+            .create_keyword(&KeywordCreate {
+                pattern: "ordering".into(),
+                criticality: Criticality::Low,
+                enabled: true,
+                ..KeywordCreate::default()
+            })
+            .unwrap();
+
+        // The space-separated legacy row is later in the same UTC day than the
+        // RFC3339 row. Lexicographic ordering compared 'T' (from the RFC3339
+        // row) against ' ' and wrongly returned the earlier alert first.
+        for (hash, detected_at) in [
+            ("rfc3339-earlier", "2024-06-01T10:00:00Z"),
+            ("space-later", "2024-06-01 12:00:00"),
+        ] {
+            db.conn
+                .execute(
+                    "INSERT INTO alerts
+                     (feed_id, keyword_id, title, content_snippet, criticality, content_hash, detected_at)
+                     VALUES (?1, ?2, NULL, 'snippet', 'Low', ?3, ?4)",
+                    params![feed_id, keyword_id, hash, detected_at],
+                )
+                .unwrap();
+        }
+
+        let alerts = db.list_alerts(&AlertFilter::default()).unwrap();
+        assert_eq!(alerts.len(), 2);
+        assert_eq!(alerts[0].alert.content_hash, "space-later");
+        assert_eq!(alerts[1].alert.content_hash, "rfc3339-earlier");
+    }
+
+    fn seed_indicator_and_provider(db: &Db) -> (i64, i64) {
+        let indicator_id = db
+            .upsert_indicator(&ExtractedIndicator {
+                indicator_type: IndicatorType::Cve,
+                value: "CVE-2025-12345".into(),
+                normalized_value: "CVE-2025-12345".into(),
+                source_field: "body".into(),
+                start_offset: 0,
+                end_offset: 14,
+                surrounding_text: "CVE-2025-12345".into(),
+                confidence_hint: Some(90),
+            })
+            .unwrap();
+        let provider_id = db
+            .create_enrichment_provider(&EnrichmentProviderCreate {
+                name: "lease-test-provider".into(),
+                provider_type: "lease_test".into(),
+                enabled: true,
+                supports_types: vec![IndicatorType::Cve],
+                ..EnrichmentProviderCreate::default()
+            })
+            .unwrap();
+        (indicator_id, provider_id)
+    }
+
+    #[test]
+    fn alert_dedup_mixed_timestamp_formats_compare_by_instant() {
+        let db = memory_db();
+        db.init_schema().unwrap();
+        // Remove first-run demo alerts so the assertion is over a known set.
+        db.conn.execute("DELETE FROM alerts", []).unwrap();
+        let feed_id = db
+            .create_feed(&FeedCreate {
+                name: "Dedup".into(),
+                url: "https://dedup.example.test/feed.xml".into(),
+                feed_type: FeedType::Rss,
+                enabled: true,
+                interval_secs: 300,
+                ..FeedCreate::default()
+            })
+            .unwrap();
+        let keyword_id = db
+            .create_keyword(&KeywordCreate {
+                pattern: "dedup".into(),
+                criticality: Criticality::Low,
+                enabled: true,
+                ..KeywordCreate::default()
+            })
+            .unwrap();
+
+        db.create_alert(&AlertCreate {
+            feed_id,
+            keyword_id,
+            title: None,
+            content_snippet: "snippet".into(),
+            criticality: Criticality::Low,
+            content_hash: "dedup-hash".into(),
+            metadata_json: None,
+        })
+        .unwrap();
+
+        assert!(db
+            .alert_exists_by_hash_window("dedup-hash", Duration::hours(1))
+            .unwrap());
+        assert_eq!(db.get_alert_count().unwrap(), 1);
+
+        // Old alerts written in mixed formats (RFC3339 'T' and SQLite's
+        // space-separated CURRENT_TIMESTAMP) must both count as older than the
+        // cutoff once comparisons are normalized to instants.
+        db.conn
+            .execute(
+                "INSERT INTO alerts (feed_id, keyword_id, title, content_snippet, criticality, content_hash, detected_at)
+                 VALUES (?1, ?2, NULL, 'old rfc3339', 'Low', 'old-rfc3339', '2020-01-01T00:00:00Z')",
+                params![feed_id, keyword_id],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO alerts (feed_id, keyword_id, title, content_snippet, criticality, content_hash, detected_at)
+                 VALUES (?1, ?2, NULL, 'old space', 'Low', 'old-space', '2019-01-01 00:00:00')",
+                params![feed_id, keyword_id],
+            )
+            .unwrap();
+
+        let cutoff = Utc::now() - Duration::hours(1);
+        assert_eq!(db.count_old_alerts(cutoff).unwrap(), 2);
+        assert_eq!(db.delete_old_alerts(cutoff).unwrap(), 2);
+        assert_eq!(db.count_old_alerts(cutoff).unwrap(), 0);
+        assert_eq!(db.get_alert_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn prune_old_ingestion_data_removes_only_rows_older_than_cutoff() {
+        let db = Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+
+        let feed_id = db
+            .create_feed(&FeedCreate {
+                name: "Prune Feed".into(),
+                url: "https://prune.example.test/feed.xml".into(),
+                feed_type: FeedType::Rss,
+                enabled: true,
+                interval_secs: 300,
+                ..FeedCreate::default()
+            })
+            .unwrap();
+        let provider_id = db
+            .create_enrichment_provider(&EnrichmentProviderCreate {
+                name: "prune-provider".into(),
+                provider_type: "mock".into(),
+                enabled: true,
+                supports_types: vec![IndicatorType::Cve],
+                ..EnrichmentProviderCreate::default()
+            })
+            .unwrap();
+        let indicator_id = db
+            .upsert_indicator(&sentinel_ioc::ExtractedIndicator {
+                indicator_type: IndicatorType::Cve,
+                value: "CVE-2099-00001".into(),
+                normalized_value: "CVE-2099-00001".into(),
+                source_field: "body".into(),
+                start_offset: 0,
+                end_offset: 13,
+                surrounding_text: "CVE-2099-00001".into(),
+                confidence_hint: Some(90),
+            })
+            .unwrap();
+
+        let cutoff = Utc::now() - Duration::days(30);
+        let old_ts = (cutoff - Duration::days(1)).to_rfc3339();
+        let old_expire_ts = (cutoff - Duration::days(2)).to_rfc3339();
+        let recent_ts = (cutoff + Duration::days(1)).to_rfc3339();
+        let recent_request_ts = Utc::now().to_rfc3339();
+
+        let exec =
+            |sql: &str, params: &[&dyn rusqlite::ToSql]| db.conn.execute(sql, params).unwrap();
+
+        // feed_items: one old, one recent.
+        exec(
+            "INSERT INTO feed_items (feed_id, title, content_hash, fetched_at)
+             VALUES (?1, 'old item', 'prune-old', ?2)",
+            params![feed_id, old_ts],
+        );
+        exec(
+            "INSERT INTO feed_items (feed_id, title, content_hash, fetched_at)
+             VALUES (?1, 'recent item', 'prune-recent', ?2)",
+            params![feed_id, recent_ts],
+        );
+
+        // feed_fetch_attempts: one old, one recent.
+        exec(
+            "INSERT INTO feed_fetch_attempts (feed_id, success, url, elapsed_ms, attempted_at)
+             VALUES (?1, 1, 'https://prune-old.example', 1, ?2)",
+            params![feed_id, old_ts],
+        );
+        exec(
+            "INSERT INTO feed_fetch_attempts (feed_id, success, url, elapsed_ms, attempted_at)
+             VALUES (?1, 1, 'https://prune-recent.example', 1, ?2)",
+            params![feed_id, recent_ts],
+        );
+
+        // enrichment_results: old by fetched_at, old by expires_at, recent.
+        exec(
+            "INSERT INTO enrichment_results (indicator_id, provider_id, status, fetched_at)
+             VALUES (?1, ?2, 'succeeded', ?3)",
+            params![indicator_id, provider_id, old_ts],
+        );
+        exec(
+            "INSERT INTO enrichment_results (indicator_id, provider_id, status, fetched_at, expires_at)
+             VALUES (?1, ?2, 'succeeded', ?3, ?4)",
+            params![indicator_id, provider_id, recent_ts, old_expire_ts],
+        );
+        exec(
+            "INSERT INTO enrichment_results (indicator_id, provider_id, status, fetched_at)
+             VALUES (?1, ?2, 'succeeded', ?3)",
+            params![indicator_id, provider_id, recent_ts],
+        );
+
+        // enrichment_provider_requests: one old, one recent (within the hour).
+        exec(
+            "INSERT INTO enrichment_provider_requests (provider_id, requested_at) VALUES (?1, ?2)",
+            params![provider_id, old_ts],
+        );
+        exec(
+            "INSERT INTO enrichment_provider_requests (provider_id, requested_at) VALUES (?1, ?2)",
+            params![provider_id, recent_request_ts],
+        );
+
+        let summary = db.prune_old_ingestion_data(cutoff).unwrap();
+        assert_eq!(
+            summary,
+            IngestionPruneSummary {
+                feed_items_deleted: 1,
+                fetch_attempts_deleted: 1,
+                enrichment_results_deleted: 2,
+                rate_limit_entries_deleted: 1,
+            }
+        );
+
+        // Recent rows remain, old rows are gone.
+        let remaining_items: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM feed_items WHERE feed_id = ?1",
+                [feed_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_items, 1);
+        let item_hash: String = db
+            .conn
+            .query_row(
+                "SELECT content_hash FROM feed_items WHERE feed_id = ?1",
+                [feed_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(item_hash, "prune-recent");
+
+        let remaining_attempts: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM feed_fetch_attempts WHERE feed_id = ?1",
+                [feed_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_attempts, 1);
+        let attempt_url: String = db
+            .conn
+            .query_row(
+                "SELECT url FROM feed_fetch_attempts WHERE feed_id = ?1",
+                [feed_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempt_url, "https://prune-recent.example");
+
+        let remaining_results: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM enrichment_results WHERE provider_id = ?1",
+                [provider_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_results, 1);
+
+        let remaining_requests: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM enrichment_provider_requests WHERE provider_id = ?1",
+                [provider_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_requests, 1);
+    }
+
+    #[test]
+    fn prune_old_ingestion_data_preserves_feed_items_with_recent_occurrences() {
+        let path = temp_db_path("prune-occurrences");
+        remove_db_files(&path);
+        let db = Db::open(&path).unwrap();
+        db.init_schema().unwrap();
+
+        let foreign_keys: i64 = db
+            .conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1, "foreign keys must enforce cascades");
+
+        let feed_id = db
+            .create_feed(&FeedCreate {
+                name: "Prune FK Feed".into(),
+                url: "https://prune-fk.example.test/feed.xml".into(),
+                feed_type: FeedType::Rss,
+                enabled: true,
+                interval_secs: 300,
+                ..FeedCreate::default()
+            })
+            .unwrap();
+        let indicator_id = db
+            .upsert_indicator(&ExtractedIndicator {
+                indicator_type: IndicatorType::Cve,
+                value: "CVE-2099-00002".into(),
+                normalized_value: "CVE-2099-00002".into(),
+                source_field: "body".into(),
+                start_offset: 0,
+                end_offset: 13,
+                surrounding_text: "CVE-2099-00002".into(),
+                confidence_hint: Some(90),
+            })
+            .unwrap();
+
+        let cutoff = Utc::now() - Duration::days(30);
+        let old_ts = (cutoff - Duration::days(1)).to_rfc3339();
+        let recent_ts = (cutoff + Duration::days(1)).to_rfc3339();
+
+        db.conn
+            .execute(
+                "INSERT INTO feed_items (feed_id, title, content_hash, fetched_at)
+                 VALUES (?1, 'referenced old item', 'prune-fk-referenced', ?2)",
+                params![feed_id, old_ts],
+            )
+            .unwrap();
+        let referenced_item_id = db.conn.last_insert_rowid();
+        db.conn
+            .execute(
+                "INSERT INTO feed_items (feed_id, title, content_hash, fetched_at)
+                 VALUES (?1, 'unreferenced old item', 'prune-fk-unreferenced', ?2)",
+                params![feed_id, old_ts],
+            )
+            .unwrap();
+        let unreferenced_item_id = db.conn.last_insert_rowid();
+        db.conn
+            .execute(
+                "INSERT INTO indicator_occurrences
+                    (indicator_id, content_item_id, feed_id, source_field, detected_at)
+                 VALUES (?1, ?2, ?3, 'body', ?4)",
+                params![indicator_id, referenced_item_id, feed_id, recent_ts],
+            )
+            .unwrap();
+
+        let summary = db.prune_old_ingestion_data(cutoff).unwrap();
+        assert_eq!(summary.feed_items_deleted, 1);
+
+        let referenced_exists: bool = db
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM feed_items WHERE id = ?1)",
+                [referenced_item_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            referenced_exists,
+            "old feed item with a recent occurrence must survive pruning"
+        );
+        let occurrence_exists: bool = db
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM indicator_occurrences WHERE content_item_id = ?1)",
+                [referenced_item_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            occurrence_exists,
+            "recent occurrence must not be cascade-deleted"
+        );
+        let unreferenced_exists: bool = db
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM feed_items WHERE id = ?1)",
+                [unreferenced_item_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            !unreferenced_exists,
+            "unreferenced old feed item must be pruned"
+        );
+
+        drop(db);
+        remove_db_files(&path);
+    }
+
+    #[test]
+    fn prune_ingestion_older_than_days_rejects_out_of_range_windows() {
+        let db = Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+
+        for days in [i64::MAX, 100_000_000] {
+            let result = db.prune_ingestion_older_than_days(days);
+            assert!(
+                result.is_err(),
+                "{days}-day retention window must be rejected instead of panicking"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_database_applies_private_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("threatdeck-perms-{}", std::process::id()));
+        let path = dir.join("test.db");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let db = Db::open(&path).unwrap();
+        db.init_schema().unwrap();
+
+        let db_mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(db_mode & 0o777, 0o600, "database file should be 0o600");
+
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = std::path::PathBuf::from(format!("{}{}", path.display(), suffix));
+            if sidecar.exists() {
+                let sidecar_mode = std::fs::metadata(&sidecar).unwrap().permissions().mode();
+                assert_eq!(
+                    sidecar_mode & 0o777,
+                    0o600,
+                    "{} should be 0o600",
+                    sidecar.display()
+                );
+            }
+        }
+
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(dir_mode & 0o777, 0o700, "parent directory should be 0o700");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feed_item_race_inserts_exactly_once() {
+        let path = temp_db_path("feed-item-race");
+        remove_db_files(&path);
+        let feed_id;
+        {
+            let db = Db::open(&path).unwrap();
+            db.init_schema().unwrap();
+            feed_id = db
+                .create_feed(&FeedCreate {
+                    name: "Race Feed".into(),
+                    url: "https://race.example.test/feed.xml".into(),
+                    feed_type: FeedType::Rss,
+                    enabled: true,
+                    interval_secs: 300,
+                    ..FeedCreate::default()
+                })
+                .unwrap();
+        }
+
+        let result = FeedResult {
+            content_hash: "feed-hash-race".into(),
+            raw_content: String::new(),
+            items: vec![FetchedFeedItem {
+                title: Some("Race item".into()),
+                description: None,
+                date: None,
+                url: Some("https://race.example.test/item".into()),
+                source: None,
+                raw_json: None,
+            }],
+        };
+
+        let barrier = Arc::new(Barrier::new(2));
+        let spawn = |barrier: Arc<Barrier>| {
+            let path = path.clone();
+            let result = result.clone();
+            std::thread::spawn(move || {
+                let db = Db::open(&path).unwrap();
+                let feed = db.get_feed(feed_id).unwrap().unwrap();
+                barrier.wait();
+                db.store_feed_result_items_with_ids(&feed, &result).unwrap()
+            })
+        };
+
+        let first_handle = spawn(barrier.clone());
+        let second_handle = spawn(barrier);
+        let first = first_handle.join().unwrap();
+        let second = second_handle.join().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert!(first[0].inserted ^ second[0].inserted);
+        assert_eq!(first[0].id, second[0].id);
+
+        let db = Db::open(&path).unwrap();
+        let items = db.list_feed_items(&FeedItemFilter::default()).unwrap();
+        assert_eq!(items.len(), 1);
+        drop(db);
+        remove_db_files(&path);
+    }
+
+    #[test]
+    fn queue_race_claims_single_job_once() {
+        let path = temp_db_path("queue-race");
+        remove_db_files(&path);
+        let job_id;
+        {
+            let db = Db::open(&path).unwrap();
+            db.init_schema().unwrap();
+            let (indicator_id, provider_id) = seed_indicator_and_provider(&db);
+            job_id = db
+                .queue_enrichment_job(indicator_id, provider_id, 100)
+                .unwrap();
+        }
+        assert!(job_id > 0);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let spawn = |barrier: Arc<Barrier>| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let db = Db::open(&path).unwrap();
+                barrier.wait();
+                db.claim_next_enrichment_jobs(1).unwrap().len()
+            })
+        };
+
+        let a_handle = spawn(barrier.clone());
+        let b_handle = spawn(barrier);
+        let a = a_handle.join().unwrap();
+        let b = b_handle.join().unwrap();
+        assert_eq!(a + b, 1);
+
+        remove_db_files(&path);
+    }
+
+    #[test]
+    fn running_lease_recovery_and_failure() {
+        let path = temp_db_path("running-lease");
+        remove_db_files(&path);
+        let job_id;
+        {
+            let db = Db::open(&path).unwrap();
+            db.init_schema().unwrap();
+            let (indicator_id, provider_id) = seed_indicator_and_provider(&db);
+            job_id = db
+                .queue_enrichment_job(indicator_id, provider_id, 100)
+                .unwrap();
+        }
+
+        // Claim with an already-expired lease, then reclaim from a fresh
+        // connection (attempt_count must advance to 2).
+        {
+            let db = Db::open(&path).unwrap();
+            let claimed = db
+                .claim_next_enrichment_jobs_with_lease(1, Duration::seconds(-1))
+                .unwrap();
+            assert_eq!(claimed.len(), 1);
+            assert_eq!(claimed[0].attempt_count, 1);
+        }
+
+        let db = Db::open(&path).unwrap();
+        let reclaimed = db.claim_next_enrichment_jobs(1).unwrap();
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].attempt_count, 2);
+
+        // Active (unexpired) lease must not be reclaimed by a fresh connection.
+        let fresh = Db::open(&path).unwrap();
+        assert!(fresh.claim_next_enrichment_jobs(1).unwrap().is_empty());
+        drop(db);
+        drop(fresh);
+
+        // Repeated expired leases increment attempts until the recovery budget
+        // is exhausted, at which point the job is transitioned to `failed`.
+        // Each claim grants an already-expired lease; the first loop iteration
+        // also simulates expiry of the long lease granted above.
+        for expected in 3..=MAX_ENRICHMENT_ATTEMPTS {
+            let worker = Db::open(&path).unwrap();
+            worker
+                .conn
+                .execute(
+                    "UPDATE enrichment_jobs SET lease_expires_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
+                    [job_id],
+                )
+                .unwrap();
+            let claimed = worker
+                .claim_next_enrichment_jobs_with_lease(1, Duration::seconds(-1))
+                .unwrap();
+            assert_eq!(claimed.len(), 1, "expected reclaim at attempt {expected}");
+            assert_eq!(claimed[0].attempt_count, expected);
+        }
+
+        let worker = Db::open(&path).unwrap();
+        assert!(worker.claim_next_enrichment_jobs(1).unwrap().is_empty());
+        let job = worker.get_enrichment_job(job_id).unwrap().unwrap();
+        assert_eq!(job.status, "failed");
+        assert_eq!(job.attempt_count, MAX_ENRICHMENT_ATTEMPTS);
+        drop(worker);
+
+        remove_db_files(&path);
+    }
+
+    #[test]
+    fn enrichment_lease_migration_is_idempotent() {
+        let db = memory_db();
+        // Build a full schema, then replace enrichment_jobs with a legacy
+        // table that predates the lease_expires_at column.
+        db.conn.execute_batch(include_str!("schema.sql")).unwrap();
+        db.conn
+            .execute_batch("DROP TABLE enrichment_jobs;")
+            .unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TABLE enrichment_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    indicator_id INTEGER NOT NULL,
+                    provider_id INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    priority INTEGER NOT NULL DEFAULT 100,
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    last_attempt_at TIMESTAMP,
+                    error_message TEXT,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );",
+            )
+            .unwrap();
+
+        db.init_schema().unwrap();
+        // Running init_schema again must not fail (idempotent migration).
+        db.init_schema().unwrap();
+
+        let mut stmt = db
+            .conn
+            .prepare("PRAGMA table_info(enrichment_jobs)")
+            .unwrap();
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(columns.iter().any(|name| name == "lease_expires_at"));
+    }
+
+    #[test]
+    fn enrichment_expiry_filters_latest_and_freshness() {
+        let db = memory_db();
+        db.init_schema().unwrap();
+        let (indicator_id, provider_id) = seed_indicator_and_provider(&db);
+
+        let label = |results: &[EnrichmentResultRecord]| -> String {
+            results
+                .iter()
+                .find_map(|result| result.verdict.as_deref())
+                .or_else(|| {
+                    results
+                        .iter()
+                        .find_map(|result| result.reputation.as_deref())
+                })
+                .unwrap_or("Unknown")
+                .to_string()
+        };
+
+        let result = |expires_at: Option<DateTime<Utc>>| sentinel_enrichment::EnrichmentResult {
+            provider_name: "lease-test-provider".into(),
+            indicator_type: IndicatorType::Cve,
+            normalized_value: "CVE-2025-12345".into(),
+            reputation: sentinel_enrichment::Reputation::Benign,
+            score: None,
+            verdict: Some("Not Listed".into()),
+            summary: None,
+            raw_json: serde_json::json!({}),
+            expires_at,
+        };
+
+        // Expired "Not Listed" result must not surface as current.
+        db.store_enrichment_result(
+            indicator_id,
+            provider_id,
+            &result(Some(Utc::now() - Duration::seconds(1))),
+        )
+        .unwrap();
+        let latest = db.get_latest_enrichment_results(indicator_id).unwrap();
+        assert!(latest.is_empty());
+        let batched = db
+            .get_latest_enrichment_results_for_indicators(&[indicator_id])
+            .unwrap();
+        assert!(!batched.contains_key(&indicator_id));
+        assert_ne!(label(&latest), "Not Listed");
+        assert!(!db
+            .has_fresh_enrichment_result(indicator_id, provider_id)
+            .unwrap());
+
+        // Unexpired result is returned and considered fresh.
+        db.store_enrichment_result(
+            indicator_id,
+            provider_id,
+            &result(Some(Utc::now() + Duration::seconds(60))),
+        )
+        .unwrap();
+        let latest = db.get_latest_enrichment_results(indicator_id).unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(label(&latest), "Not Listed");
+        let batched = db
+            .get_latest_enrichment_results_for_indicators(&[indicator_id])
+            .unwrap();
+        assert_eq!(batched[&indicator_id].len(), 1);
+        assert!(db
+            .has_fresh_enrichment_result(indicator_id, provider_id)
+            .unwrap());
+    }
 }
 
 // ── FeedStatus FromStr ─────────────────────────────────────────────────────
@@ -4810,6 +5958,15 @@ pub struct FeedHealthRecord {
     pub last_fetch_at: Option<DateTime<Utc>>,
     pub last_fetch_success_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+}
+
+/// Per-table deleted-row counts produced by [`Db::prune_old_ingestion_data`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IngestionPruneSummary {
+    pub feed_items_deleted: usize,
+    pub fetch_attempts_deleted: usize,
+    pub enrichment_results_deleted: usize,
+    pub rate_limit_entries_deleted: usize,
 }
 
 impl Db {

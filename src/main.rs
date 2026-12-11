@@ -27,9 +27,10 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use feed::diagnostics::{redact_diagnostic_text, redact_url_credentials};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
@@ -153,9 +154,38 @@ struct Cli {
     /// Output path for report export
     #[arg(long)]
     report_output: Option<PathBuf>,
+    /// Prune feed items, fetch attempts, and expired enrichment results older than DAYS
+    #[arg(long, value_name = "DAYS")]
+    prune_ingestion_days: Option<i64>,
     /// Overwrite existing report file
     #[arg(long)]
     report_overwrite: bool,
+}
+
+fn execute_enrich_once(
+    db: &db::Db,
+    data_dir: &Path,
+    limit: i64,
+    app_config: &config::AppConfig,
+) -> Result<usize> {
+    if !app_config.enrichment.enabled {
+        return Ok(0);
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("creating enrichment runtime")?;
+    runtime.block_on(enrichment::run_enrichment_once(
+        db,
+        data_dir,
+        limit,
+        app_config.network.tls_trust_store,
+    ))
+}
+
+fn execute_prune_ingestion(db: &db::Db, days: i64) -> Result<db::IngestionPruneSummary> {
+    db.prune_ingestion_older_than_days(days)
 }
 
 fn main() -> Result<()> {
@@ -198,17 +228,24 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Some(days) = cli.prune_ingestion_days {
+        let summary = execute_prune_ingestion(&db, days)?;
+        println!(
+            "Pruned {} feed item(s), {} fetch attempt(s), {} enrichment result(s), and {} rate-limit row(s).",
+            summary.feed_items_deleted,
+            summary.fetch_attempts_deleted,
+            summary.enrichment_results_deleted,
+            summary.rate_limit_entries_deleted
+        );
+        return Ok(());
+    }
+
     if cli.enrich_once {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("creating enrichment runtime")?;
-        let processed = runtime.block_on(enrichment::run_enrichment_once(
-            &db,
-            &paths.data_dir,
-            cli.enrich_limit,
-            app_config.network.tls_trust_store,
-        ))?;
+        if !app_config.enrichment.enabled {
+            println!("Enrichment is disabled in configuration; processed 0 enrichment job(s).");
+            return Ok(());
+        }
+        let processed = execute_enrich_once(&db, &paths.data_dir, cli.enrich_limit, &app_config)?;
         println!("Processed {processed} enrichment job(s).");
         return Ok(());
     }
@@ -481,22 +518,7 @@ fn main() -> Result<()> {
         if alerts.is_empty() {
             println!("No alerts found.");
         } else {
-            println!(
-                "{:>6} {:>8} {:>12} {:>14} {:>12} {:>20} Title",
-                "ID", "Severity", "Status", "Disposition", "Owner", "Detected"
-            );
-            for a in alerts {
-                let sev = format!("{:?}", a.alert.effective_severity());
-                let status = format!("{:?}", a.alert.status);
-                let disp = format!("{:?}", a.alert.disposition);
-                let owner = a.alert.owner.as_deref().unwrap_or("-");
-                let dt = a.alert.detected_at.format("%Y-%m-%d %H:%M");
-                let title = a.alert.title.as_deref().unwrap_or("(untitled)");
-                println!(
-                    "{:>6} {:>8} {:>12} {:>14} {:>12} {:>20} {}",
-                    a.alert.id, sev, status, disp, owner, dt, title
-                );
-            }
+            print!("{}", format_alert_list(&alerts));
         }
         return Ok(());
     }
@@ -576,6 +598,66 @@ fn check_feed_url(url: &str) {
     print!("{}", format_feed_diagnostic_report(None, &outcome.attempt));
 }
 
+/// Removes terminal escape sequences, control characters, and bidi overrides
+/// from untrusted text before it is written to the terminal.
+fn sanitize_terminal_text(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.next() {
+                Some('[') => skip_csi_sequence(&mut chars),
+                Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
+                    skip_string_sequence(&mut chars);
+                }
+                Some(_) | None => {}
+            },
+            '\u{009b}' => skip_csi_sequence(&mut chars),
+            '\u{0090}' | '\u{0098}' | '\u{009d}' | '\u{009e}' | '\u{009f}' => {
+                skip_string_sequence(&mut chars);
+            }
+            '\r' | '\n' | '\t' => output.push(' '),
+            '\u{2028}' | '\u{2029}' => {}
+            control if control.is_control() => {}
+            bidi if is_bidi_control(bidi) => {}
+            printable => output.push(printable),
+        }
+    }
+
+    output
+}
+
+fn skip_csi_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for ch in chars.by_ref() {
+        if ('\u{40}'..='\u{7e}').contains(&ch) {
+            break;
+        }
+    }
+}
+
+fn skip_string_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x07' | '\u{009c}' => break,
+            '\x1b' => {
+                if chars.peek() == Some(&'\\') {
+                    chars.next();
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn format_feed_diagnostic_report(
     feed_name: Option<&str>,
     attempt: &feed::diagnostics::FetchAttempt,
@@ -584,11 +666,20 @@ fn format_feed_diagnostic_report(
     let mut output = String::new();
     output.push_str("Feed diagnostic report\n");
     if let Some(feed_name) = feed_name {
-        output.push_str(&format!("Feed: {feed_name}\n"));
+        output.push_str(&format!(
+            "Feed: {}\n",
+            sanitize_terminal_text(&redact_diagnostic_text(feed_name))
+        ));
     }
-    output.push_str(&format!("URL: {}\n", attempt.url));
+    output.push_str(&format!(
+        "URL: {}\n",
+        sanitize_terminal_text(&redact_url_credentials(&attempt.url))
+    ));
     if let Some(final_url) = attempt.final_url.as_deref() {
-        output.push_str(&format!("Final URL: {final_url}\n"));
+        output.push_str(&format!(
+            "Final URL: {}\n",
+            sanitize_terminal_text(&redact_url_credentials(final_url))
+        ));
     }
     output.push_str(&format!("Result: {status}\n"));
     output.push_str(&format!("Elapsed: {}ms\n", attempt.elapsed_ms));
@@ -606,12 +697,38 @@ fn format_feed_diagnostic_report(
     if let Some(diagnostic) = &attempt.diagnostic {
         output.push_str(&format!("Phase: {}\n", diagnostic.phase.label()));
         output.push_str(&format!("Kind: {}\n", diagnostic.kind.label()));
-        output.push_str(&format!("Summary: {}\n", diagnostic.summary));
+        output.push_str(&format!(
+            "Summary: {}\n",
+            sanitize_terminal_text(&redact_diagnostic_text(&diagnostic.summary))
+        ));
         if let Some(detail) = diagnostic.detail.as_deref() {
-            output.push_str(&format!("Detail: {detail}\n"));
+            output.push_str(&format!(
+                "Detail: {}\n",
+                sanitize_terminal_text(&redact_diagnostic_text(detail))
+            ));
         }
     }
 
+    output
+}
+
+fn format_alert_list(alerts: &[crate::types::AlertWithMeta]) -> String {
+    let mut output = format!(
+        "{:>6} {:>8} {:>12} {:>14} {:>12} {:>20} Title\n",
+        "ID", "Severity", "Status", "Disposition", "Owner", "Detected"
+    );
+    for entry in alerts {
+        let severity = format!("{:?}", entry.alert.effective_severity());
+        let status = format!("{:?}", entry.alert.status);
+        let disposition = format!("{:?}", entry.alert.disposition);
+        let owner = sanitize_terminal_text(entry.alert.owner.as_deref().unwrap_or("-"));
+        let detected_at = entry.alert.detected_at.format("%Y-%m-%d %H:%M");
+        let title = sanitize_terminal_text(entry.alert.title.as_deref().unwrap_or("(untitled)"));
+        output.push_str(&format!(
+            "{:>6} {:>8} {:>12} {:>14} {:>12} {:>20} {}\n",
+            entry.alert.id, severity, status, disposition, owner, detected_at, title
+        ));
+    }
     output
 }
 
@@ -630,12 +747,12 @@ fn print_enrichment_queue(jobs: &[db::EnrichmentJobWithContext]) {
             "{:<6} {:<10} {:<14} {:<10} {:<8} {:<20} {:<32} {}",
             job.id,
             job.status,
-            job.provider_name,
+            sanitize_terminal_text(&job.provider_name),
             format!("{:?}", job.indicator_type),
             job.attempt_count,
             job.next_attempt_at.format("%Y-%m-%d %H:%M"),
-            truncate_display(&job.indicator_value, 32),
-            job.error_message.as_deref().unwrap_or("")
+            truncate_display(&sanitize_terminal_text(&job.indicator_value), 32),
+            sanitize_terminal_text(job.error_message.as_deref().unwrap_or(""))
         );
     }
 }
@@ -659,8 +776,8 @@ fn print_enrichment_providers(providers: &[db::EnrichmentProviderRecord]) {
             .join("|");
         println!(
             "{:<20} {:<14} {:<8} {:<10} {}",
-            provider.name,
-            provider.provider_type,
+            sanitize_terminal_text(&provider.name),
+            sanitize_terminal_text(&provider.provider_type),
             if provider.enabled { "yes" } else { "no" },
             provider
                 .rate_limit_per_minute
@@ -712,10 +829,10 @@ fn print_ioc_list(db: &db::Db, indicators: &[db::IndicatorRecord]) {
             "{:<6} {:<12} {:<14} {:<8} {:<20} {}",
             indicator.id,
             format!("{:?}", indicator.indicator_type),
-            truncate_display(&reputation, 14),
+            truncate_display(&sanitize_terminal_text(&reputation), 14),
             indicator.sighting_count,
             indicator.last_seen_at.format("%Y-%m-%d %H:%M"),
-            indicator.normalized_value
+            sanitize_terminal_text(&indicator.normalized_value)
         );
     }
 }
@@ -737,7 +854,7 @@ fn print_ioc_show(db: &db::Db, value: &str) -> Result<()> {
     });
 
     let Some(indicator) = matches.first() else {
-        println!("Indicator not found: {value}");
+        println!("Indicator not found: {}", sanitize_terminal_text(value));
         return Ok(());
     };
     let Some(detail) = db.get_indicator_detail(indicator.id)? else {
@@ -824,7 +941,10 @@ fn format_ioc_detail(
 ) -> String {
     let indicator = &detail.indicator;
     let mut output = String::new();
-    output.push_str(&format!("Indicator: {}\n", indicator.normalized_value));
+    output.push_str(&format!(
+        "Indicator: {}\n",
+        sanitize_terminal_text(&indicator.normalized_value)
+    ));
     output.push_str(&format!("Type: {:?}\n", indicator.indicator_type));
     output.push_str(&format!("Sightings: {}\n", indicator.sighting_count));
     output.push_str(&format!(
@@ -837,7 +957,7 @@ fn format_ioc_detail(
     ));
     output.push_str(&format!(
         "Reputation: {}\n",
-        ui::indicators::enrichment_reputation_label(enrichment)
+        sanitize_terminal_text(&ui::indicators::enrichment_reputation_label(enrichment))
     ));
 
     if !enrichment.is_empty() {
@@ -851,8 +971,8 @@ fn format_ioc_detail(
                     .score
                     .map(|score| score.to_string())
                     .unwrap_or_else(|| "-".into()),
-                result.verdict.as_deref().unwrap_or("-"),
-                result.summary.as_deref().unwrap_or("-")
+                sanitize_terminal_text(result.verdict.as_deref().unwrap_or("-")),
+                sanitize_terminal_text(result.summary.as_deref().unwrap_or("-"))
             ));
         }
     }
@@ -864,7 +984,7 @@ fn format_ioc_detail(
                 "- alert {:?}, feed {:?}, field {}, offsets {}-{}, seen {}\n",
                 occurrence.alert_id,
                 occurrence.feed_id,
-                occurrence.source_field.as_deref().unwrap_or("-"),
+                sanitize_terminal_text(occurrence.source_field.as_deref().unwrap_or("-")),
                 occurrence
                     .start_offset
                     .map(|offset| offset.to_string())
@@ -909,8 +1029,8 @@ fn format_extracted_indicators(indicators: &[sentinel_ioc::ExtractedIndicator]) 
         output.push_str(&format!(
             "{:<12} {:<64} {}:{}-{}\n",
             format!("{:?}", indicator.indicator_type),
-            truncate_display(&indicator.normalized_value, 64),
-            indicator.source_field,
+            truncate_display(&sanitize_terminal_text(&indicator.normalized_value), 64),
+            sanitize_terminal_text(&indicator.source_field),
             indicator.start_offset,
             indicator.end_offset
         ));
@@ -1192,8 +1312,9 @@ fn run_app(
 #[cfg(test)]
 mod tests {
     use super::{
-        cisa_kev_cache_path, csv_escape, format_extracted_indicators,
-        format_feed_diagnostic_report, format_ioc_detail, format_ioc_export_csv, truncate_display,
+        cisa_kev_cache_path, csv_escape, execute_enrich_once, execute_prune_ingestion,
+        format_alert_list, format_extracted_indicators, format_feed_diagnostic_report,
+        format_ioc_detail, format_ioc_export_csv, sanitize_terminal_text, truncate_display,
     };
     use crate::db::{IndicatorDetail, IndicatorOccurrence, IndicatorRecord};
     use crate::feed::diagnostics::{
@@ -1356,11 +1477,277 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_terminal_text_strips_escape_sequences_and_bidi_overrides() {
+        let raw =
+            "A\x1b[2J B\x1b]0;title\x07 C\x1b]52;c;Y2xpcGJvYXJk\x1b\\ D\r\nE\u{202e}F\u{2066}G\x7f";
+        let sanitized = sanitize_terminal_text(raw);
+
+        assert!(!sanitized.contains('\x1b'), "ESC survived: {sanitized:?}");
+        assert!(!sanitized.contains('\x07'), "BEL survived: {sanitized:?}");
+        assert!(!sanitized.contains('\r'), "CR survived: {sanitized:?}");
+        assert!(!sanitized.contains('\n'), "LF survived: {sanitized:?}");
+        assert!(!sanitized.contains('\x7f'), "DEL survived: {sanitized:?}");
+        assert!(!sanitized.contains('\u{202e}'), "bidi override survived");
+        assert!(!sanitized.contains('\u{2066}'), "bidi isolate survived");
+        assert_eq!(sanitized.replace(' ', ""), "ABCDEFG");
+    }
+
+    #[test]
+    fn sanitize_terminal_text_strips_line_separators_and_directional_marks() {
+        let raw = "a\u{2028}b\u{2029}c\u{061c}d\u{200e}e\u{200f}f";
+        let sanitized = sanitize_terminal_text(raw);
+        assert_eq!(
+            sanitized, "abcdef",
+            "separators/directional marks survived: {sanitized:?}"
+        );
+    }
+
+    #[test]
+    fn format_alert_list_strips_terminal_escapes_from_titles() {
+        use crate::types::{Alert, AlertDisposition, AlertStatus, AlertWithMeta, Criticality};
+
+        let alert = AlertWithMeta {
+            alert: Alert {
+                id: 1,
+                feed_id: 2,
+                keyword_id: 3,
+                title: Some("Evil\x1b[2JTitle\x1b]0;pwn\x07".into()),
+                content_snippet: "snippet".into(),
+                criticality: Criticality::High,
+                read: false,
+                content_hash: "hash".into(),
+                detected_at: Utc::now(),
+                metadata_json: None,
+                status: AlertStatus::New,
+                disposition: AlertDisposition::Unknown,
+                severity_override: None,
+                confidence_score: None,
+                owner: Some("analyst\x1b[31m".into()),
+                triage_notes: None,
+                acknowledged_at: None,
+                investigating_at: None,
+                escalated_at: None,
+                closed_at: None,
+                closed_reason: None,
+            },
+            feed_name: "Feed\x1b[2J".into(),
+            keyword_pattern: "pattern".into(),
+            tags: Vec::new(),
+        };
+
+        let rendered = format_alert_list(&[alert]);
+
+        assert!(!rendered.contains('\x1b'), "ESC survived: {rendered:?}");
+        assert!(!rendered.contains('\x07'), "BEL survived: {rendered:?}");
+        assert!(rendered.contains("EvilTitle"));
+        assert!(rendered.contains("analyst"));
+    }
+
+    #[test]
+    fn format_feed_diagnostic_report_redacts_legacy_credentials() {
+        let raw_url =
+            "http://user:DUMMY_PASSWORD@example.invalid/feed?api_key=DUMMY_KEY&format=json";
+        let attempt = FetchAttempt {
+            id: None,
+            feed_id: Some(7),
+            attempted_at: Some(Utc::now()),
+            success: false,
+            url: raw_url.into(),
+            final_url: Some(raw_url.into()),
+            http_status: Some(401),
+            elapsed_ms: 12,
+            diagnostic: Some(FetchDiagnostic {
+                phase: FetchFailurePhase::HttpStatus,
+                kind: FetchFailureKind::HttpStatusClientError,
+                summary: "request to http://user:DUMMY_PASSWORD@example.invalid/feed failed".into(),
+                detail: Some("api_key=DUMMY_KEY".into()),
+                http_status: Some(401),
+                url: raw_url.into(),
+                final_url: Some(raw_url.into()),
+                elapsed_ms: 12,
+            }),
+            items_seen: None,
+            items_new: None,
+        };
+
+        let output = format_feed_diagnostic_report(Some("Example"), &attempt);
+
+        assert!(
+            !output.contains("DUMMY_PASSWORD"),
+            "password leaked: {output}"
+        );
+        assert!(!output.contains("DUMMY_KEY"), "api key leaked: {output}");
+        assert!(output.contains("example.invalid/feed"));
+        assert!(output.contains("format=json"));
+    }
+
+    #[test]
+    fn format_ioc_detail_strips_terminal_escapes_from_untrusted_text() {
+        let now = Utc::now();
+        let detail = IndicatorDetail {
+            indicator: IndicatorRecord {
+                id: 1,
+                indicator_type: IndicatorType::Url,
+                value: "http://evil.example/drop".into(),
+                normalized_value: "http://evil.example/drop".into(),
+                first_seen_at: now,
+                last_seen_at: now,
+                sighting_count: 1,
+                confidence_score: None,
+                risk_score: None,
+                metadata_json: None,
+                created_at: now,
+                updated_at: now,
+            },
+            occurrences: Vec::new(),
+        };
+        let enrichment = vec![crate::db::EnrichmentResultRecord {
+            id: 1,
+            indicator_id: 1,
+            provider_id: 2,
+            status: "succeeded".into(),
+            reputation: Some("Malicious".into()),
+            score: Some(90),
+            verdict: Some("\x1b[31mMAL\x1b[0m\x1b]0;pwn\x07".into()),
+            summary: Some("urlhaus\x1b[2Jsummary".into()),
+            raw_json: None,
+            fetched_at: now,
+            expires_at: None,
+            created_at: now,
+            updated_at: now,
+        }];
+
+        let output = format_ioc_detail(&detail, &enrichment);
+
+        assert!(!output.contains('\x1b'), "ESC survived: {output:?}");
+        assert!(!output.contains('\x07'), "BEL survived: {output:?}");
+        assert!(output.contains("MAL"));
+        assert!(output.contains("urlhaussummary"));
+    }
+
+    #[test]
     fn cisa_kev_cache_path_uses_data_dir() {
         let path = cisa_kev_cache_path(std::path::Path::new("/tmp/threatdeck-data"));
         assert_eq!(
             path,
             std::path::Path::new("/tmp/threatdeck-data").join("cisa-kev.json")
         );
+    }
+
+    #[test]
+    fn execute_enrich_once_returns_zero_and_leaves_job_queued_when_disabled() {
+        let db = crate::db::Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+        let indicator_id = db
+            .upsert_indicator(&sentinel_ioc::ExtractedIndicator {
+                indicator_type: IndicatorType::Cve,
+                value: "CVE-2025-12345".into(),
+                normalized_value: "CVE-2025-12345".into(),
+                source_field: "body".into(),
+                start_offset: 0,
+                end_offset: 14,
+                surrounding_text: "CVE-2025-12345".into(),
+                confidence_hint: Some(90),
+            })
+            .unwrap();
+        let provider_id = db
+            .create_enrichment_provider(&crate::db::EnrichmentProviderCreate {
+                name: "mock-kev".into(),
+                provider_type: "mock".into(),
+                enabled: true,
+                supports_types: vec![IndicatorType::Cve],
+                ..crate::db::EnrichmentProviderCreate::default()
+            })
+            .unwrap();
+        let job_id = db
+            .queue_enrichment_job(indicator_id, provider_id, 100)
+            .unwrap();
+        let mut app_config = crate::config::AppConfig::default();
+        app_config.enrichment.enabled = false;
+
+        let processed = execute_enrich_once(
+            &db,
+            std::path::Path::new("/tmp/threatdeck-unused-data-dir"),
+            5,
+            &app_config,
+        )
+        .unwrap();
+
+        assert_eq!(processed, 0);
+        let job = db.get_enrichment_job(job_id).unwrap().unwrap();
+        assert_eq!(job.status, "pending");
+        assert_eq!(job.attempt_count, 0);
+        assert!(job.error_message.is_none());
+    }
+
+    #[test]
+    fn execute_prune_ingestion_deletes_only_old_ingestion_rows() {
+        let path =
+            std::env::temp_dir().join(format!("threatdeck-main-prune-{}.db", std::process::id()));
+        let remove_files = |path: &std::path::Path| {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(path.with_extension("db-wal"));
+            let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        };
+        remove_files(&path);
+
+        let db = crate::db::Db::open(&path).unwrap();
+        db.init_schema().unwrap();
+        let feed_id = db
+            .create_feed(&crate::db::FeedCreate {
+                name: "Prune Feed".into(),
+                url: "https://prune.example.test/feed.xml".into(),
+                feed_type: crate::types::FeedType::Rss,
+                enabled: true,
+                interval_secs: 300,
+                ..crate::db::FeedCreate::default()
+            })
+            .unwrap();
+
+        let old_ts = (Utc::now() - chrono::Duration::days(40)).to_rfc3339();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer
+            .execute(
+                "INSERT INTO feed_items (feed_id, title, content_hash, fetched_at)
+                 VALUES (?1, 'old item', 'prune-old-item', ?2)",
+                rusqlite::params![feed_id, old_ts],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO feed_items (feed_id, title, content_hash, fetched_at)
+                 VALUES (?1, 'recent item', 'prune-recent-item', CURRENT_TIMESTAMP)",
+                rusqlite::params![feed_id],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO feed_fetch_attempts (feed_id, success, url, elapsed_ms, attempted_at)
+                 VALUES (?1, 1, 'https://prune-old.example', 1, ?2)",
+                rusqlite::params![feed_id, old_ts],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO feed_fetch_attempts (feed_id, success, url, elapsed_ms, attempted_at)
+                 VALUES (?1, 1, 'https://prune-recent.example', 1, CURRENT_TIMESTAMP)",
+                rusqlite::params![feed_id],
+            )
+            .unwrap();
+        drop(writer);
+
+        let summary = execute_prune_ingestion(&db, 30).unwrap();
+        assert_eq!(
+            summary,
+            crate::db::IngestionPruneSummary {
+                feed_items_deleted: 1,
+                fetch_attempts_deleted: 1,
+                enrichment_results_deleted: 0,
+                rate_limit_entries_deleted: 0,
+            }
+        );
+
+        drop(db);
+        remove_files(&path);
     }
 }

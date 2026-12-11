@@ -1,9 +1,9 @@
+use crate::config::{create_dir_all_private, create_new_file_private, write_file_private};
 use crate::db::{AlertFilter, AlertReportData, Db, FeedHealthRecord};
 use crate::types::AlertWithMeta;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 use threatdeck_report::{
     generate_filename, render_alert_collection_report, render_alert_report,
@@ -43,11 +43,10 @@ impl ReportService {
             return Err(threatdeck_report::ReportError::ExportPathExists(output_path).into());
         }
 
-        fs::create_dir_all(export_dir)
+        create_dir_all_private(export_dir)
             .with_context(|| format!("creating export directory: {}", export_dir.display()))?;
 
-        fs::write(&output_path, &markdown)
-            .with_context(|| format!("writing report file: {}", output_path.display()))?;
+        write_export_file(&output_path, &markdown, options.overwrite)?;
 
         let bytes_written = markdown.len() as u64;
 
@@ -81,11 +80,10 @@ impl ReportService {
             return Err(threatdeck_report::ReportError::ExportPathExists(output_path).into());
         }
 
-        fs::create_dir_all(export_dir)
+        create_dir_all_private(export_dir)
             .with_context(|| format!("creating export directory: {}", export_dir.display()))?;
 
-        fs::write(&output_path, &markdown)
-            .with_context(|| format!("writing report file: {}", output_path.display()))?;
+        write_export_file(&output_path, &markdown, options.overwrite)?;
 
         let bytes_written = markdown.len() as u64;
 
@@ -118,11 +116,10 @@ impl ReportService {
             return Err(threatdeck_report::ReportError::ExportPathExists(output_path).into());
         }
 
-        fs::create_dir_all(export_dir)
+        create_dir_all_private(export_dir)
             .with_context(|| format!("creating export directory: {}", export_dir.display()))?;
 
-        fs::write(&output_path, &markdown)
-            .with_context(|| format!("writing report file: {}", output_path.display()))?;
+        write_export_file(&output_path, &markdown, options.overwrite)?;
 
         let bytes_written = markdown.len() as u64;
 
@@ -361,6 +358,26 @@ impl ReportService {
         })
     }
 }
+
+/// Writes a rendered report, honouring `overwrite` and keeping the file
+/// owner-only (mode `0600` on Unix) whenever the platform supports it.
+fn write_export_file(path: &Path, contents: &str, overwrite: bool) -> Result<()> {
+    if overwrite {
+        return write_file_private(path, contents.as_bytes())
+            .with_context(|| format!("writing report file: {}", path.display()));
+    }
+
+    match create_new_file_private(path, contents.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(threatdeck_report::ReportError::ExportPathExists(path.to_path_buf()).into())
+        }
+        Err(e) => {
+            Err(anyhow::Error::new(e).context(format!("writing report file: {}", path.display())))
+        }
+    }
+}
+
 fn validated_report_filename(
     output_path: Option<&std::path::PathBuf>,
     default: impl FnOnce() -> String,
@@ -551,5 +568,62 @@ mod tests {
             .unwrap();
         assert_eq!(result.path, export_dir.join("report.md"));
         assert!(result.path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn report_export_uses_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let db = seeded_db();
+        let service = ReportService::new();
+        let export_dir = temp_export_dir("private-perms");
+        let _ = std::fs::remove_dir_all(&export_dir);
+
+        let options = ReportExportOptions {
+            output_path: Some(std::path::PathBuf::from("private-report.md")),
+            ..ReportExportOptions::default()
+        };
+
+        let result = service
+            .export_alert_report(&db, 1, &options, &export_dir)
+            .unwrap();
+
+        let dir_mode = std::fs::metadata(&export_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "export dir not owner-only");
+        let file_mode = std::fs::metadata(&result.path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "report file not owner-only");
+
+        // Existing files are still protected when overwrite is not allowed.
+        let err = service
+            .export_alert_report(&db, 1, &options, &export_dir)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("already exists"),
+            "expected export-path-exists error, got: {err:#}"
+        );
+
+        // Explicit overwrite re-tightens a file whose mode was loosened.
+        std::fs::set_permissions(&result.path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let overwrite_options = ReportExportOptions {
+            output_path: Some(std::path::PathBuf::from("private-report.md")),
+            overwrite: true,
+            ..ReportExportOptions::default()
+        };
+        service
+            .export_alert_report(&db, 1, &overwrite_options, &export_dir)
+            .unwrap();
+        let file_mode = std::fs::metadata(&result.path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "overwritten report file not owner-only");
+
+        let _ = std::fs::remove_dir_all(&export_dir);
     }
 }

@@ -57,10 +57,26 @@ impl AutoFetcher {
         db_path: PathBuf,
         interval_minutes: u32,
         tls_trust_store: TlsTrustStore,
+        config: crate::config::AppConfig,
+        tx: mpsc::Sender<AutoFetchMessage>,
+    ) -> Result<Self, std::io::Error> {
+        Self::spawn_with_interval(
+            db_path,
+            Duration::from_secs((interval_minutes.max(1) as u64) * 60),
+            tls_trust_store,
+            config,
+            tx,
+        )
+    }
+
+    pub(crate) fn spawn_with_interval(
+        db_path: PathBuf,
+        interval: Duration,
+        tls_trust_store: TlsTrustStore,
+        config: crate::config::AppConfig,
         tx: mpsc::Sender<AutoFetchMessage>,
     ) -> Result<Self, std::io::Error> {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        let interval = Duration::from_secs((interval_minutes.max(1) as u64) * 60);
 
         let handle = thread::Builder::new()
             .name("auto-fetcher".to_owned())
@@ -82,6 +98,9 @@ impl AutoFetcher {
                 };
 
                 loop {
+                    // Wait for the configured interval (or a stop request)
+                    // before each cycle so startup does not fire a live fetch
+                    // immediately and DB errors back off instead of spinning.
                     match stop_rx.recv_timeout(interval) {
                         Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                             send_msg(&tx, AutoFetchMessage::Stopped);
@@ -109,6 +128,7 @@ impl AutoFetcher {
                     };
 
                     let mut alerts_created = 0usize;
+                    let mut feeds_attempted = 0usize;
                     let mut feeds_succeeded = 0usize;
                     let mut errors = Vec::new();
 
@@ -131,6 +151,23 @@ impl AutoFetcher {
                     };
 
                     for feed in &feeds {
+                        // Re-read the feed from the database so a disable,
+                        // delete, or URL/credential edit made while this cycle
+                        // is running takes effect before any network request.
+                        let current_feed = match db.get_feed(feed.id) {
+                            Ok(Some(current_feed)) if current_feed.enabled => current_feed,
+                            Ok(Some(_)) | Ok(None) => continue,
+                            Err(e) => {
+                                push_error(
+                                    &mut errors,
+                                    format!("Feed '{}' state check failed: {}", feed.name, e),
+                                );
+                                continue;
+                            }
+                        };
+                        feeds_attempted += 1;
+                        let feed = &current_feed;
+
                         let template = match feed.api_template_id {
                             Some(id) => match db.get_template(id) {
                                 Ok(template) => template,
@@ -163,8 +200,8 @@ impl AutoFetcher {
                                     );
                                 }
                                 feeds_succeeded += 1;
-                                match AlertEngine::process_feed_result(
-                                    &db, feed, &result, &keywords,
+                                match AlertEngine::process_feed_result_with_config(
+                                    &db, feed, &result, &keywords, &config,
                                 ) {
                                     Ok(alerts) => {
                                         alerts_created += alerts.len();
@@ -206,7 +243,7 @@ impl AutoFetcher {
                     if !send_msg(
                         &tx,
                         AutoFetchMessage::Completed {
-                            feeds_attempted: feeds.len(),
+                            feeds_attempted,
                             feeds_succeeded,
                             alerts_created,
                             errors,
@@ -245,7 +282,156 @@ impl Drop for AutoFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use crate::config::AppConfig;
+    use crate::db::{Db, FeedCreate, FeedUpdate};
+    use crate::types::FeedType;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    const RSS_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Loopback Audit Feed</title>
+    <link>http://127.0.0.1/</link>
+    <description>Test feed</description>
+    <item>
+      <title>Ransomware exploits CVE-2025-12345</title>
+      <link>http://127.0.0.1/item/1</link>
+      <description>Patch now</description>
+    </item>
+  </channel>
+</rss>"#;
+
+    fn temp_db_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "threatdeck-autofetch-{}-{}.db",
+            name,
+            std::process::id()
+        ))
+    }
+
+    fn cleanup_db(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    /// Binds a non-blocking loopback listener and returns it with its feed URL.
+    fn loopback_listener() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let address = listener.local_addr().expect("read listener address");
+        (listener, format!("http://{}/feed.xml", address))
+    }
+
+    /// Serves `RSS_BODY` once over loopback, running `before_response` after
+    /// the request arrives and before the response is written.
+    fn serve_rss_once(
+        listener: TcpListener,
+        before_response: impl FnOnce() + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut request = [0u8; 2048];
+                        let _ = std::io::Read::read(&mut stream, &mut request);
+                        before_response();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            RSS_BODY.len(),
+                            RSS_BODY
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+                        let _ = std::io::Write::flush(&mut stream);
+                        return;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            }
+        })
+    }
+
+    /// Serves `RSS_BODY` once over loopback and returns the feed URL.
+    fn start_loopback_rss_server() -> (String, std::thread::JoinHandle<()>) {
+        let (listener, url) = loopback_listener();
+        (url, serve_rss_once(listener, || {}))
+    }
+
+    /// Runs one auto-fetch cycle against a loopback RSS feed and returns the
+    /// number of enrichment jobs queued by that cycle.
+    fn enrichment_jobs_after_one_cycle(name: &str, config: AppConfig) -> usize {
+        let db_path = temp_db_path(name);
+        cleanup_db(&db_path);
+
+        let db = Db::open(&db_path).expect("open test db");
+        db.init_schema().expect("init test schema");
+        // Disable the demo catalog so the cycle only fetches the loopback feed.
+        // The seeded feeds have seeded alerts attached, so they cannot be deleted.
+        for existing in db.list_feeds(None).expect("list seeded feeds") {
+            db.update_feed(
+                existing.id,
+                &FeedUpdate {
+                    enabled: Some(false),
+                    ..FeedUpdate::default()
+                },
+            )
+            .expect("disable seeded feed");
+        }
+
+        let (url, server) = start_loopback_rss_server();
+        db.create_feed(&FeedCreate {
+            name: "Loopback RSS".into(),
+            url,
+            feed_type: FeedType::Rss,
+            enabled: true,
+            interval_secs: 300,
+            ..FeedCreate::default()
+        })
+        .expect("create loopback feed");
+
+        let (tx, rx) = mpsc::channel();
+        let fetcher = AutoFetcher::spawn_with_interval(
+            db_path.clone(),
+            Duration::from_millis(10),
+            TlsTrustStore::Bundled,
+            config,
+            tx,
+        )
+        .expect("spawn auto-fetcher");
+
+        let feeds_attempted = match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(AutoFetchMessage::Completed {
+                feeds_attempted, ..
+            }) => feeds_attempted,
+            Ok(AutoFetchMessage::Stopped) => {
+                panic!("auto-fetcher stopped before completing a cycle")
+            }
+            Err(e) => panic!("timed out waiting for auto-fetch cycle: {}", e),
+        };
+
+        fetcher.stop();
+        server.join().expect("join loopback server");
+
+        assert_eq!(feeds_attempted, 1, "expected exactly one feed attempt");
+        let jobs = db
+            .list_enrichment_jobs(10)
+            .expect("list enrichment jobs")
+            .len();
+
+        drop(db);
+        cleanup_db(&db_path);
+        jobs
+    }
 
     #[test]
     fn push_error_caps_at_max() {
@@ -266,9 +452,15 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
 
         let (tx, rx) = mpsc::channel();
-        // Use a long interval so the thread doesn't do work before we stop it
-        let fetcher = AutoFetcher::spawn(db_path.clone(), 9999, TlsTrustStore::Bundled, tx)
-            .expect("spawn should succeed");
+        // Use a long interval so the worker cannot start a second cycle.
+        let fetcher = AutoFetcher::spawn(
+            db_path.clone(),
+            9999,
+            TlsTrustStore::Bundled,
+            AppConfig::default(),
+            tx,
+        )
+        .expect("spawn should succeed");
         fetcher.stop();
 
         // We may get a Completed message first (DB open failed or empty feeds),
@@ -282,6 +474,152 @@ mod tests {
         }
         assert!(got_stopped, "Expected Stopped message after stop()");
 
-        let _ = std::fs::remove_file(&db_path);
+        cleanup_db(&db_path);
+    }
+
+    #[test]
+    fn auto_fetch_skips_enrichment_when_disabled() {
+        let mut config = AppConfig::default();
+        config.enrichment.enabled = false;
+        config.enrichment.enrich_only_alert_indicators = true;
+
+        let jobs = enrichment_jobs_after_one_cycle("enrichment-disabled", config);
+        assert_eq!(jobs, 0);
+    }
+
+    #[test]
+    fn auto_fetch_queues_content_indicators_when_enrichment_enabled() {
+        let mut config = AppConfig::default();
+        config.enrichment.enabled = true;
+        config.enrichment.enrich_only_alert_indicators = false;
+
+        let jobs = enrichment_jobs_after_one_cycle("enrichment-enabled", config);
+        assert_eq!(jobs, 1);
+    }
+
+    /// Feed A's server revokes feed B (disable or delete) before answering, so
+    /// the same cycle must skip feed B without ever contacting its listener.
+    fn stale_feed_revocation_case(name: &str, delete: bool) {
+        let db_path = temp_db_path(name);
+        cleanup_db(&db_path);
+
+        let db = Db::open(&db_path).expect("open test db");
+        db.init_schema().expect("init test schema");
+        for existing in db.list_feeds(None).expect("list seeded feeds") {
+            db.update_feed(
+                existing.id,
+                &FeedUpdate {
+                    enabled: Some(false),
+                    ..FeedUpdate::default()
+                },
+            )
+            .expect("disable seeded feed");
+        }
+
+        let (listener_a, url_a) = loopback_listener();
+        let (listener_b, url_b) = loopback_listener();
+
+        let feed_a_id = db
+            .create_feed(&FeedCreate {
+                name: "Live feed".into(),
+                url: url_a,
+                feed_type: FeedType::Rss,
+                enabled: true,
+                interval_secs: 300,
+                ..FeedCreate::default()
+            })
+            .expect("create feed A");
+        let feed_b_id = db
+            .create_feed(&FeedCreate {
+                name: "Revoked feed".into(),
+                url: url_b,
+                feed_type: FeedType::Rss,
+                enabled: true,
+                interval_secs: 300,
+                ..FeedCreate::default()
+            })
+            .expect("create feed B");
+        assert!(
+            feed_a_id < feed_b_id,
+            "feed A must be fetched before feed B"
+        );
+
+        let hook_db_path = db_path.clone();
+        let server_a = serve_rss_once(listener_a, move || {
+            let hook_db = Db::open(&hook_db_path).expect("open hook db");
+            if delete {
+                hook_db.delete_feed(feed_b_id).expect("delete revoked feed");
+            } else {
+                hook_db
+                    .update_feed(
+                        feed_b_id,
+                        &FeedUpdate {
+                            enabled: Some(false),
+                            ..FeedUpdate::default()
+                        },
+                    )
+                    .expect("disable revoked feed");
+            }
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let fetcher = AutoFetcher::spawn_with_interval(
+            db_path.clone(),
+            Duration::from_millis(10),
+            TlsTrustStore::Bundled,
+            AppConfig::default(),
+            tx,
+        )
+        .expect("spawn auto-fetcher");
+
+        let (attempted, succeeded) = match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(AutoFetchMessage::Completed {
+                feeds_attempted,
+                feeds_succeeded,
+                ..
+            }) => (feeds_attempted, feeds_succeeded),
+            Ok(AutoFetchMessage::Stopped) => {
+                panic!("auto-fetcher stopped before completing a cycle")
+            }
+            Err(e) => match listener_b.accept() {
+                Ok(_) => panic!("revoked feed was contacted after mid-cycle revocation"),
+                Err(_) => panic!("timed out waiting for auto-fetch cycle: {}", e),
+            },
+        };
+
+        fetcher.stop();
+        server_a.join().expect("join feed A server");
+
+        assert_eq!(attempted, 1, "revoked feed must not count as attempted");
+        assert_eq!(succeeded, 1, "feed A should be fetched successfully");
+
+        match listener_b.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(_) => panic!("revoked feed was contacted after mid-cycle revocation"),
+            Err(e) => panic!("unexpected listener error: {}", e),
+        }
+
+        let revoked = db.get_feed(feed_b_id).expect("read revoked feed");
+        if delete {
+            assert!(revoked.is_none(), "feed B should have been deleted");
+        } else {
+            assert!(
+                !revoked.expect("feed B row").enabled,
+                "feed B should have been disabled"
+            );
+        }
+
+        drop(db);
+        cleanup_db(&db_path);
+    }
+
+    #[test]
+    fn auto_fetch_skips_feed_disabled_mid_cycle() {
+        stale_feed_revocation_case("mid-cycle-disable", false);
+    }
+
+    #[test]
+    fn auto_fetch_skips_feed_deleted_mid_cycle() {
+        stale_feed_revocation_case("mid-cycle-delete", true);
     }
 }

@@ -3,12 +3,13 @@ use crate::db::AlertCreate;
 use crate::db::Db;
 use crate::types::*;
 use anyhow::Result;
-use sentinel_ioc::{extract_indicators, ExtractionField, ExtractionInput};
+use sentinel_ioc::{extract_indicators_with_limit, ExtractionField, ExtractionInput};
 use sha2::{Digest, Sha256};
 
 pub struct AlertEngine;
 
 impl AlertEngine {
+    #[deprecated(note = "use process_feed_result_with_config with saved AppConfig")]
     pub fn process_feed_result(
         db: &Db,
         feed: &Feed,
@@ -35,14 +36,15 @@ impl AlertEngine {
                     .map(|stored_item| stored_item.inserted)
                     .unwrap_or(false)
             {
-                let indicators = extract_indicators(&ExtractionInput {
-                    content_item_id: stored_item.map(|stored_item| stored_item.id),
-                    alert_id: None,
-                    feed_id: Some(feed.id),
-                    fields: extraction_fields_for_item(item, config.ioc.extract_from_raw_json),
-                });
-                let indicators =
-                    limit_indicators(indicators, config.ioc.max_indicators_per_content_item);
+                let indicators = extract_indicators_with_limit(
+                    &ExtractionInput {
+                        content_item_id: stored_item.map(|stored_item| stored_item.id),
+                        alert_id: None,
+                        feed_id: Some(feed.id),
+                        fields: extraction_fields_for_item(item, config.ioc.extract_from_raw_json),
+                    },
+                    config.ioc.max_indicators_per_content_item,
+                );
                 let indicator_ids = db.store_extracted_indicators(
                     &indicators,
                     None,
@@ -79,11 +81,6 @@ impl AlertEngine {
                 hasher.update(hash_input.as_bytes());
                 let content_hash = hex::encode(hasher.finalize());
 
-                // Deduplication check
-                if db.alert_exists_by_hash_window(&content_hash, chrono::Duration::hours(1))? {
-                    continue;
-                }
-
                 let snippet = truncate_chars(&content, 200);
 
                 let alert = AlertCreate {
@@ -96,16 +93,26 @@ impl AlertEngine {
                     metadata_json: item.raw_json.clone(),
                 };
 
-                let alert_id = db.create_alert(&alert)?;
+                // Atomic check-then-insert: a concurrent worker ingesting the
+                // same item cannot also insert this alert within the window.
+                let Some(alert_id) =
+                    db.create_alert_if_not_duplicate(&alert, chrono::Duration::hours(1))?
+                else {
+                    continue;
+                };
                 if config.ioc.enabled && content_indicator_ids.is_empty() {
-                    let indicators = extract_indicators(&ExtractionInput {
-                        content_item_id: stored_item.map(|stored_item| stored_item.id),
-                        alert_id: Some(alert_id),
-                        feed_id: Some(feed.id),
-                        fields: extraction_fields_for_item(item, config.ioc.extract_from_raw_json),
-                    });
-                    let indicators =
-                        limit_indicators(indicators, config.ioc.max_indicators_per_content_item);
+                    let indicators = extract_indicators_with_limit(
+                        &ExtractionInput {
+                            content_item_id: stored_item.map(|stored_item| stored_item.id),
+                            alert_id: Some(alert_id),
+                            feed_id: Some(feed.id),
+                            fields: extraction_fields_for_item(
+                                item,
+                                config.ioc.extract_from_raw_json,
+                            ),
+                        },
+                        config.ioc.max_indicators_per_content_item,
+                    );
                     let indicator_ids = db.store_extracted_indicators(
                         &indicators,
                         Some(alert_id),
@@ -174,17 +181,6 @@ fn extraction_fields_for_item(
     fields
 }
 
-fn limit_indicators(
-    indicators: Vec<sentinel_ioc::ExtractedIndicator>,
-    limit: usize,
-) -> Vec<sentinel_ioc::ExtractedIndicator> {
-    if limit == 0 {
-        Vec::new()
-    } else {
-        indicators.into_iter().take(limit).collect()
-    }
-}
-
 fn truncate_chars(value: &str, max_chars: usize) -> String {
     let mut chars = value.chars();
     let truncated: String = chars.by_ref().take(max_chars).collect();
@@ -198,10 +194,32 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::FeedCreate;
+    use crate::config::{EnrichmentConfig, IocConfig};
+    use crate::db::{EnrichmentProviderCreate, FeedCreate};
+    use std::sync::{Arc, Barrier};
 
     fn temp_db_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("threatdeck-{}-{}.db", name, std::process::id()))
+    }
+
+    fn remove_db_files(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    fn isolated_ingestion_config() -> AppConfig {
+        AppConfig {
+            ioc: IocConfig {
+                enabled: false,
+                ..IocConfig::default()
+            },
+            enrichment: EnrichmentConfig {
+                enabled: false,
+                ..EnrichmentConfig::default()
+            },
+            ..AppConfig::default()
+        }
     }
 
     #[test]
@@ -234,7 +252,14 @@ mod tests {
             }],
         };
 
-        let alerts = AlertEngine::process_feed_result(&db, &feed, &result, &[]).unwrap();
+        let alerts = AlertEngine::process_feed_result_with_config(
+            &db,
+            &feed,
+            &result,
+            &[],
+            &AppConfig::default(),
+        )
+        .unwrap();
         assert!(alerts.is_empty());
         let items = db.list_feed_items(&FeedItemFilter::default()).unwrap();
         assert_eq!(items.len(), 1);
@@ -293,7 +318,14 @@ mod tests {
             }],
         };
 
-        let alerts = AlertEngine::process_feed_result(&db, &feed, &result, &keywords).unwrap();
+        let alerts = AlertEngine::process_feed_result_with_config(
+            &db,
+            &feed,
+            &result,
+            &keywords,
+            &AppConfig::default(),
+        )
+        .unwrap();
         assert_eq!(alerts.len(), 1);
 
         let indicators = db.list_indicators_for_alert(alerts[0].id).unwrap();
@@ -364,7 +396,14 @@ mod tests {
             }],
         };
 
-        let alerts = AlertEngine::process_feed_result(&db, &feed, &result, &keywords).unwrap();
+        let alerts = AlertEngine::process_feed_result_with_config(
+            &db,
+            &feed,
+            &result,
+            &keywords,
+            &AppConfig::default(),
+        )
+        .unwrap();
         assert_eq!(alerts.len(), 1);
 
         let jobs = db.claim_next_enrichment_jobs(10).unwrap();
@@ -372,5 +411,220 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn ingestion_alert_race_dedupes_identical_alert() {
+        let path = temp_db_path("alert-engine-race");
+        remove_db_files(&path);
+
+        let feed_id;
+        let keyword_id;
+        let baseline;
+        {
+            let db = Db::open(&path).unwrap();
+            db.init_schema().unwrap();
+            baseline = db.get_alert_count().unwrap();
+            feed_id = db
+                .create_feed(&FeedCreate {
+                    name: "Race Feed".into(),
+                    url: "https://race.example.test/feed.xml".into(),
+                    feed_type: FeedType::Rss,
+                    enabled: true,
+                    interval_secs: 300,
+                    ..FeedCreate::default()
+                })
+                .unwrap();
+            keyword_id = db
+                .create_keyword(&crate::db::KeywordCreate {
+                    pattern: "breach".into(),
+                    is_regex: false,
+                    case_sensitive: false,
+                    criticality: Criticality::High,
+                    enabled: true,
+                })
+                .unwrap();
+        }
+
+        let path_for_thread = path.clone();
+        let barrier = Arc::new(Barrier::new(2));
+        let result = FeedResult {
+            content_hash: "feed-hash-race".into(),
+            raw_content: String::new(),
+            items: vec![FetchedFeedItem {
+                title: Some("Massive breach disclosed".into()),
+                description: Some("Customer data exposed".into()),
+                date: None,
+                url: Some("https://race.example.test/1".into()),
+                source: None,
+                raw_json: None,
+            }],
+        };
+
+        let spawn = |barrier: Arc<Barrier>| {
+            let path = path_for_thread.clone();
+            let result = result.clone();
+            std::thread::spawn(move || {
+                let db = Db::open(&path).unwrap();
+                let feed = db.get_feed(feed_id).unwrap().unwrap();
+                let keywords = vec![db.get_keyword(keyword_id).unwrap().unwrap()];
+                let config = isolated_ingestion_config();
+                barrier.wait();
+                AlertEngine::process_feed_result_with_config(
+                    &db, &feed, &result, &keywords, &config,
+                )
+                .map(|alerts| alerts.len())
+                .unwrap()
+            })
+        };
+
+        let a = spawn(barrier.clone());
+        let b = spawn(barrier);
+        let _created_a = a.join().unwrap();
+        let _created_b = b.join().unwrap();
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.get_alert_count().unwrap(), baseline + 1);
+        drop(db);
+        remove_db_files(&path);
+    }
+
+    #[test]
+    fn auto_config_disables_enrichment_queuing() {
+        let path = temp_db_path("alert-engine-auto-config");
+        remove_db_files(&path);
+        let db = Db::open(&path).unwrap();
+        db.init_schema().unwrap();
+
+        let feed_id = db
+            .create_feed(&FeedCreate {
+                name: "IOC Feed".into(),
+                url: "https://ioc.example.test/feed.xml".into(),
+                feed_type: FeedType::Rss,
+                enabled: true,
+                interval_secs: 300,
+                ..FeedCreate::default()
+            })
+            .unwrap();
+        let keyword_id = db
+            .create_keyword(&crate::db::KeywordCreate {
+                pattern: "ransomware".into(),
+                is_regex: false,
+                case_sensitive: false,
+                criticality: Criticality::High,
+                enabled: true,
+            })
+            .unwrap();
+        db.create_enrichment_provider(&EnrichmentProviderCreate {
+            name: "cisa-kev".into(),
+            provider_type: "cisa_kev".into(),
+            enabled: true,
+            supports_types: vec![sentinel_ioc::IndicatorType::Cve],
+            ..EnrichmentProviderCreate::default()
+        })
+        .unwrap();
+
+        let feed = db.get_feed(feed_id).unwrap().unwrap();
+        let keywords = vec![db.get_keyword(keyword_id).unwrap().unwrap()];
+        let result = FeedResult {
+            content_hash: "feed-hash-auto-config".into(),
+            raw_content: String::new(),
+            items: vec![FetchedFeedItem {
+                title: Some("Ransomware mentions CVE-2025-12345".into()),
+                description: Some("New post".into()),
+                date: None,
+                url: None,
+                source: None,
+                raw_json: None,
+            }],
+        };
+
+        let config = AppConfig {
+            enrichment: EnrichmentConfig {
+                enabled: false,
+                enrich_only_alert_indicators: true,
+            },
+            ..AppConfig::default()
+        };
+
+        let alerts =
+            AlertEngine::process_feed_result_with_config(&db, &feed, &result, &keywords, &config)
+                .unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert!(db.claim_next_enrichment_jobs(10).unwrap().is_empty());
+
+        drop(db);
+        remove_db_files(&path);
+    }
+
+    #[test]
+    fn processing_feed_result_caps_indicators_per_content_item() {
+        let path = temp_db_path("alert-engine-indicator-limit");
+        remove_db_files(&path);
+        let db = Db::open(&path).unwrap();
+        db.init_schema().unwrap();
+        let feed_id = db
+            .create_feed(&FeedCreate {
+                name: "Limit Feed".into(),
+                url: "https://limit.example.test/feed.xml".into(),
+                feed_type: FeedType::Rss,
+                enabled: true,
+                interval_secs: 300,
+                ..FeedCreate::default()
+            })
+            .unwrap();
+        let keyword_id = db
+            .create_keyword(&crate::db::KeywordCreate {
+                pattern: "ransomware".into(),
+                is_regex: false,
+                case_sensitive: false,
+                criticality: Criticality::High,
+                enabled: true,
+            })
+            .unwrap();
+        let feed = db.get_feed(feed_id).unwrap().unwrap();
+        let keywords = vec![db.get_keyword(keyword_id).unwrap().unwrap()];
+
+        let mut description = String::new();
+        for id in 0..300 {
+            description.push_str(&format!("CVE-2025-{id:05} "));
+        }
+        let result = FeedResult {
+            content_hash: "feed-hash-indicator-limit".into(),
+            raw_content: String::new(),
+            items: vec![FetchedFeedItem {
+                title: Some("Ransomware roundup".into()),
+                description: Some(description),
+                date: None,
+                url: None,
+                source: None,
+                raw_json: None,
+            }],
+        };
+        let config = AppConfig {
+            ioc: IocConfig {
+                max_indicators_per_content_item: 25,
+                ..IocConfig::default()
+            },
+            enrichment: EnrichmentConfig {
+                enabled: false,
+                ..EnrichmentConfig::default()
+            },
+            ..AppConfig::default()
+        };
+
+        let alerts =
+            AlertEngine::process_feed_result_with_config(&db, &feed, &result, &keywords, &config)
+                .unwrap();
+        assert_eq!(alerts.len(), 1);
+
+        let items = db.list_feed_items(&FeedItemFilter::default()).unwrap();
+        let indicators = db
+            .list_indicators_for_content_item(items[0].item.id)
+            .unwrap();
+        assert_eq!(indicators.len(), 25);
+
+        drop(db);
+        remove_db_files(&path);
     }
 }
