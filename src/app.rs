@@ -21,6 +21,13 @@ pub enum InputMode {
     Typing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotificationFormTab {
+    #[default]
+    Channel,
+    Routing,
+}
+
 #[derive(Debug, Clone)]
 pub enum NotifyWorkerMessage {
     DeliveriesProcessed {
@@ -151,6 +158,7 @@ pub struct App {
     pub settings_enrichment_providers: Vec<EnrichmentProviderRecord>,
     pub settings_enrichment_provider_selected: usize,
     pub settings_notif_form: bool,
+    pub settings_notif_form_tab: NotificationFormTab,
     pub settings_notif_form_data: NotificationForm,
     pub settings_notif_form_edit_id: Option<i64>,
     pub settings_cleanup_preview: Option<u64>,
@@ -266,6 +274,7 @@ impl App {
             settings_enrichment_providers: Vec::new(),
             settings_enrichment_provider_selected: 0,
             settings_notif_form: false,
+            settings_notif_form_tab: NotificationFormTab::Channel,
             settings_notif_form_data: NotificationForm::default(),
             settings_notif_form_edit_id: None,
             settings_cleanup_preview: None,
@@ -503,6 +512,12 @@ impl App {
             return;
         }
 
+        // Modal shortcuts (notably 1/2) take precedence over screen navigation.
+        if self.screen == Screen::Settings && self.settings_notif_form {
+            ui::settings::handle_key(self, key);
+            return;
+        }
+
         if self.input_mode == InputMode::Typing {
             if key.code == KeyCode::Esc {
                 self.input_mode = InputMode::Normal;
@@ -595,6 +610,10 @@ impl App {
             discord_configured: has_channel(NotificationChannel::Discord),
             webhook_configured: has_channel(NotificationChannel::Webhook),
             email_configured: has_channel(NotificationChannel::Email),
+            slack_configured: has_channel(NotificationChannel::Slack),
+            teams_configured: has_channel(NotificationChannel::Teams),
+            ntfy_configured: has_channel(NotificationChannel::Ntfy),
+            matrix_configured: has_channel(NotificationChannel::Matrix),
         }
     }
 
@@ -992,6 +1011,12 @@ impl App {
                 self.test_first_notification(NotificationChannel::Webhook)
             }
             AppAction::NotifyTestEmail => self.test_first_notification(NotificationChannel::Email),
+            AppAction::NotifyTestSlack => self.test_first_notification(NotificationChannel::Slack),
+            AppAction::NotifyTestTeams => self.test_first_notification(NotificationChannel::Teams),
+            AppAction::NotifyTestNtfy => self.test_first_notification(NotificationChannel::Ntfy),
+            AppAction::NotifyTestMatrix => {
+                self.test_first_notification(NotificationChannel::Matrix)
+            }
             AppAction::NotifyTestSelected => {
                 if let Some(cfg) = self
                     .settings_notifications
@@ -1138,12 +1163,6 @@ impl App {
         } else if self.tags_assignment_mode {
             self.tags_assignment_mode = false;
             self.tags_assignment_target = None;
-        } else if self.settings_notif_form {
-            self.settings_notif_form = false;
-            self.settings_notif_form_data = NotificationForm::default();
-            self.settings_notif_form_edit_id = None;
-            self.input_mode = InputMode::Normal;
-            self.form_focus = 0;
         } else {
             self.go_back();
         }

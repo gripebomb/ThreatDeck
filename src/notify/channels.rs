@@ -1,4 +1,4 @@
-//! Webhook and Discord transports, plus notification configuration validation
+//! HTTP notification transports, plus notification configuration validation
 //! and starter templates.
 
 use super::{
@@ -9,7 +9,8 @@ use crate::config::TlsTrustStore;
 use crate::feed::diagnostics::{redact_diagnostic_text, redact_url_credentials};
 use crate::types::{
     Alert, Criticality, DeliveryTriggerKind, DiscordConfig, EmailConfig, Feed, Keyword,
-    NotificationChannel, NotificationConfig, WebhookConfig,
+    MatrixConfig, NotificationChannel, NotificationConfig, NtfyConfig, SlackConfig, TeamsConfig,
+    WebhookConfig,
 };
 use lettre::message::Mailbox;
 use serde_json::{json, Value};
@@ -86,6 +87,18 @@ pub fn default_config_template(channel: NotificationChannel) -> String {
         NotificationChannel::Discord => {
             r#"{"webhook_url":"https://discord.com/api/webhooks/ID/TOKEN"}"#.to_string()
         }
+        NotificationChannel::Slack => {
+            r##"{"webhook_url":"https://hooks.slack.com/services/T000/B000/XXX","channel":"#alerts","username":"ThreatDeck"}"##.to_string()
+        }
+        NotificationChannel::Teams => {
+            r#"{"webhook_url":"https://outlook.office.com/webhook/ID"}"#.to_string()
+        }
+        NotificationChannel::Ntfy => {
+            r#"{"server_url":"https://ntfy.sh","topic":"threatdeck-alerts","token":"env:THREATDECK_NTFY_TOKEN"}"#.to_string()
+        }
+        NotificationChannel::Matrix => {
+            r#"{"homeserver_url":"https://matrix.example.org","room_id":"!roomid:example.org","access_token":"env:THREATDECK_MATRIX_TOKEN"}"#.to_string()
+        }
     }
 }
 
@@ -95,11 +108,148 @@ pub fn validate_notification_config(
     channel: NotificationChannel,
     config_json: &str,
 ) -> Result<(), String> {
+    check_config(channel, config_json, false)
+}
+
+fn check_config(
+    channel: NotificationChannel,
+    config_json: &str,
+    resolve: bool,
+) -> Result<(), String> {
     match channel {
-        NotificationChannel::Email => validate_email_config(config_json),
-        NotificationChannel::Webhook => validate_webhook_config(config_json),
-        NotificationChannel::Discord => validate_discord_config(config_json),
+        NotificationChannel::Email => return validate_email_config(config_json),
+        NotificationChannel::Webhook => return validate_webhook_config(config_json),
+        NotificationChannel::Discord => return validate_discord_config(config_json),
+        NotificationChannel::Slack => slack_config(config_json, resolve).map(drop),
+        NotificationChannel::Teams => teams_config(config_json, resolve).map(drop),
+        NotificationChannel::Ntfy => ntfy_config(config_json, resolve).map(drop),
+        NotificationChannel::Matrix => matrix_config(config_json, resolve).map(drop),
     }
+    .map_err(|error| error.message)
+}
+
+// Serde's type errors can quote offending values, including raw credentials.
+fn parse_config<T: serde::de::DeserializeOwned>(
+    json: &str,
+    label: &str,
+) -> Result<T, DeliveryError> {
+    serde_json::from_str(json).map_err(|error| {
+        DeliveryError::permanent(
+            None,
+            format!(
+                "{label}: invalid config JSON at line {}, column {}",
+                error.line(),
+                error.column()
+            ),
+        )
+    })
+}
+
+/// During form validation references need not exist yet. Diagnosis and delivery
+/// both resolve them and check the actual values before any network access.
+fn prepare_secret(value: &mut String, resolve: bool, field: &str) -> Result<(), DeliveryError> {
+    validate_env_ref_syntax(value.trim()).map_err(|e| DeliveryError::permanent(None, e))?;
+    if resolve && value.trim().starts_with("env:") {
+        *value = resolve_secret_value(value.trim())?;
+    }
+    if value.trim().is_empty() || value.contains(['\r', '\n']) {
+        return Err(DeliveryError::permanent(
+            None,
+            format!("{field} must be non-empty and single-line"),
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_endpoint(
+    url: &mut String,
+    resolve: bool,
+    require_https: bool,
+    allow_insecure_http: bool,
+    label: &str,
+) -> Result<(), DeliveryError> {
+    let from_env = url.trim().starts_with("env:");
+    prepare_secret(url, resolve, label)?;
+    if from_env && !resolve {
+        return Ok(());
+    }
+    let raw = url.trim();
+    let require_https = require_https || redact_url_credentials(raw) != raw;
+    let parsed =
+        validate_endpoint_url(raw, require_https, allow_insecure_http, label).map_err(|error| {
+            if from_env {
+                env_url_error(error, label)
+            } else {
+                error
+            }
+        })?;
+    *url = parsed.into();
+    Ok(())
+}
+
+fn slack_config(json: &str, resolve: bool) -> Result<SlackConfig, DeliveryError> {
+    let mut cfg: SlackConfig = parse_config(json, "Slack")?;
+    prepare_endpoint(
+        &mut cfg.webhook_url,
+        resolve,
+        true,
+        cfg.allow_insecure_http,
+        "Slack webhook_url",
+    )?;
+    Ok(cfg)
+}
+
+fn teams_config(json: &str, resolve: bool) -> Result<TeamsConfig, DeliveryError> {
+    let mut cfg: TeamsConfig = parse_config(json, "Teams")?;
+    prepare_endpoint(
+        &mut cfg.webhook_url,
+        resolve,
+        true,
+        cfg.allow_insecure_http,
+        "Teams webhook_url",
+    )?;
+    Ok(cfg)
+}
+
+fn ntfy_config(json: &str, resolve: bool) -> Result<NtfyConfig, DeliveryError> {
+    let mut cfg: NtfyConfig = parse_config(json, "ntfy")?;
+    let topic = cfg.topic.trim();
+    if topic.is_empty() || topic == "." || topic.contains('/') || topic.contains("..") {
+        return Err(DeliveryError::permanent(
+            None,
+            "ntfy: topic must be a non-empty path segment without / or ..",
+        ));
+    }
+    prepare_endpoint(
+        &mut cfg.server_url,
+        resolve,
+        cfg.token.is_some(),
+        cfg.allow_insecure_http,
+        "ntfy server_url",
+    )?;
+    if let Some(token) = &mut cfg.token {
+        prepare_secret(token, resolve, "ntfy token")?;
+    }
+    Ok(cfg)
+}
+
+fn matrix_config(json: &str, resolve: bool) -> Result<MatrixConfig, DeliveryError> {
+    let mut cfg: MatrixConfig = parse_config(json, "Matrix")?;
+    if matches!(cfg.room_id.trim(), "" | "." | "..") {
+        return Err(DeliveryError::permanent(
+            None,
+            "Matrix: room_id is required",
+        ));
+    }
+    prepare_endpoint(
+        &mut cfg.homeserver_url,
+        resolve,
+        true,
+        cfg.allow_insecure_http,
+        "Matrix homeserver_url",
+    )?;
+    prepare_secret(&mut cfg.access_token, resolve, "Matrix access_token")?;
+    Ok(cfg)
 }
 
 fn validate_email_config(config_json: &str) -> Result<(), String> {
@@ -228,7 +378,8 @@ fn validate_discord_config(config_json: &str) -> Result<(), String> {
 /// Validates `cfg` and confirms that every `env:` reference it contains is
 /// currently set to a non-empty value. Environment values are never echoed.
 pub fn diagnose_notification_config(cfg: &NotificationConfig) -> Result<String, String> {
-    validate_notification_config(cfg.channel, &cfg.config_json)?;
+    super::diagnose_notification_routing(cfg.routing_json.as_deref())?;
+    check_config(cfg.channel, &cfg.config_json, true)?;
 
     let mut references = BTreeSet::new();
     match cfg.channel {
@@ -273,6 +424,10 @@ pub fn diagnose_notification_config(cfg: &NotificationConfig) -> Result<String, 
                 }
             }
         }
+        NotificationChannel::Slack
+        | NotificationChannel::Teams
+        | NotificationChannel::Ntfy
+        | NotificationChannel::Matrix => {}
     }
 
     for var in references {
@@ -295,16 +450,22 @@ fn env_reference_var(raw: &str) -> Option<String> {
         .filter(|var| !var.is_empty())
 }
 
-/// Posts a JSON payload with the notification timeout and redirect policy.
+enum HttpPayload {
+    PostJson(Value),
+    PutJson(Value),
+    PostText(String),
+}
+
+/// Sends a payload with the notification timeout and redirect policy.
 ///
 /// `secrets_to_scrub` lists resolved secret values (URLs, path tokens, header
 /// values). Every transport/status diagnostic is scrubbed against them before
 /// the error leaves this module: response bodies and transport messages can
 /// echo the request URL or an authentication header back at us.
-fn post_json(
+fn send_http(
     url: &str,
     headers: &[(String, String)],
-    payload: Value,
+    payload: HttpPayload,
     label: &str,
     tls_trust_store: TlsTrustStore,
     secrets_to_scrub: &[&str],
@@ -318,12 +479,22 @@ fn post_json(
         })?
         .build();
 
-    let mut request = agent.post(url).timeout(Duration::from_secs(30));
+    let mut request = match payload {
+        HttpPayload::PutJson(_) => agent.put(url),
+        HttpPayload::PostJson(_) | HttpPayload::PostText(_) => agent.post(url),
+    }
+    .timeout(Duration::from_secs(30));
     for (name, value) in headers {
         request = request.set(name, value);
     }
 
-    match request.send_json(payload) {
+    let result = match payload {
+        HttpPayload::PostJson(json) | HttpPayload::PutJson(json) => request.send_json(json),
+        HttpPayload::PostText(text) => request
+            .set("Content-Type", "text/plain; charset=utf-8")
+            .send_string(&text),
+    };
+    match result {
         Ok(response) => {
             let status = response.status();
             let response = crate::http::reject_redirect(response, label).map_err(|error| {
@@ -342,6 +513,9 @@ fn post_json(
             let retryable = code == 429 || (500..600).contains(&code);
             let message = if body.trim().is_empty() {
                 format!("{label}: HTTP {code}")
+            } else if !secrets_to_scrub.is_empty() {
+                // A server can reflect even partial, encoded or truncated credentials.
+                format!("{label}: HTTP {code}: REDACTED")
             } else {
                 format!(
                     "{label}: HTTP {code}: {}",
@@ -358,7 +532,12 @@ fn post_json(
             None,
             format!(
                 "{label}: transport error: {}",
-                scrub_secrets(&transport_error_detail(&error), secrets_to_scrub)
+                if secrets_to_scrub.is_empty() {
+                    transport_error_detail(&error)
+                } else {
+                    // DNS and proxy messages can quote only part of a secret URL.
+                    error.kind().to_string()
+                }
             ),
         )),
     }
@@ -466,6 +645,272 @@ fn env_url_error(error: DeliveryError, label: &str) -> DeliveryError {
     )
 }
 
+pub(super) struct AlertMessage<'a> {
+    pub alert: &'a Alert,
+    pub feed: &'a Feed,
+    pub keyword: &'a Keyword,
+    pub context: &'a AlertNotificationContext,
+    pub trigger_kind: DeliveryTriggerKind,
+}
+
+impl AlertMessage<'_> {
+    fn title(&self) -> String {
+        let prefix = if self.trigger_kind == DeliveryTriggerKind::Test {
+            "[TEST] "
+        } else {
+            ""
+        };
+        format!("{prefix}ThreatDeck alert from {}", self.feed.name)
+    }
+
+    fn facts(&self) -> [(&'static str, String); 6] {
+        [
+            ("Severity", self.alert.effective_severity().to_string()),
+            ("Feed", self.feed.name.clone()),
+            ("Keyword", self.keyword.pattern.clone()),
+            ("Alert ID", self.alert.id.to_string()),
+            ("Tags", self.context.tags_summary()),
+            ("Trigger", self.trigger_kind.to_string()),
+        ]
+    }
+
+    fn details(&self) -> String {
+        format!(
+            "IOCs: {}\nEnrichment: {}",
+            self.context.indicator_summary(),
+            self.context.enrichment_summary()
+        )
+    }
+
+    fn text(&self) -> String {
+        use std::fmt::Write;
+        let mut body = self.title();
+        for (name, value) in self.facts() {
+            write!(body, "\n{name}: {value}").unwrap();
+        }
+        write!(
+            body,
+            "\n\n{}\n\n{}",
+            self.alert.content_snippet,
+            self.details()
+        )
+        .unwrap();
+        body
+    }
+}
+
+pub(super) fn send_slack(
+    cfg: &NotificationConfig,
+    message: &AlertMessage<'_>,
+    tls: TlsTrustStore,
+) -> Result<DeliveryOutcome, DeliveryError> {
+    let cfg = slack_config(&cfg.config_json, true)?;
+    let title = truncate_chars(&message.title(), 150);
+    let fields = message.facts().into_iter().map(|(name, value)| {
+        json!({"type":"plain_text", "text": truncate_chars(&format!("{name}: {value}"), 2000)})
+    }).collect::<Vec<_>>();
+    let section = |text: &str| {
+        json!({
+            "type": "section",
+            "text": {"type":"plain_text", "text":truncate_chars(text, 3000)}
+        })
+    };
+    let mut payload = json!({
+        "text": title,
+        "blocks": [
+            {"type":"header", "text":{"type":"plain_text","text":title}},
+            {"type":"section", "fields":fields},
+            section(&format!("Content: {}", message.alert.content_snippet)),
+            section(&format!("IOCs: {}", message.context.indicator_summary())),
+            section(&format!("Enrichment: {}", message.context.enrichment_summary())),
+        ]
+    });
+    if let Some(channel) = cfg.channel {
+        payload["channel"] = Value::String(channel);
+    }
+    if let Some(username) = cfg.username {
+        payload["username"] = Value::String(username);
+    }
+    send_http(
+        &cfg.webhook_url,
+        &[],
+        HttpPayload::PostJson(payload),
+        "Slack notification",
+        tls,
+        &[&cfg.webhook_url],
+    )
+}
+
+pub(super) fn send_teams(
+    cfg: &NotificationConfig,
+    message: &AlertMessage<'_>,
+    tls: TlsTrustStore,
+) -> Result<DeliveryOutcome, DeliveryError> {
+    let cfg = teams_config(&cfg.config_json, true)?;
+    let facts = message
+        .facts()
+        .into_iter()
+        .map(|(name, value)| json!({"title":name, "value":value}))
+        .collect::<Vec<_>>();
+    let payload = json!({
+        "type": "message",
+        "attachments": [{
+            "contentType": "application/vnd.microsoft.card.adaptive",
+            "content": {
+                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                "type": "AdaptiveCard",
+                "version": "1.4",
+                "body": [
+                    {"type":"TextBlock","weight":"Bolder","size":"Medium","wrap":true,"text":message.title()},
+                    {"type":"FactSet","facts":facts},
+                    {"type":"TextBlock","wrap":true,"text":message.alert.content_snippet},
+                    {"type":"TextBlock","wrap":true,"text":message.details()},
+                ]
+            }
+        }]
+    });
+    send_http(
+        &cfg.webhook_url,
+        &[],
+        HttpPayload::PostJson(payload),
+        "Teams notification",
+        tls,
+        &[&cfg.webhook_url],
+    )
+}
+
+// Encode one path segment, not a form field: spaces must be %20, not '+'.
+fn encoded_segment(value: &str) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            write!(encoded, "%{byte:02X}").unwrap();
+        }
+    }
+    encoded
+}
+
+// Keep any base path and query credentials, without appending to the query.
+fn append_path(base: &str, path: &str) -> String {
+    let split = base.find(['?', '#']).unwrap_or(base.len());
+    let (base, suffix) = base.split_at(split);
+    format!("{}/{path}{suffix}", base.trim_end_matches('/'))
+}
+
+pub(super) fn send_ntfy(
+    cfg: &NotificationConfig,
+    message: &AlertMessage<'_>,
+    tls: TlsTrustStore,
+) -> Result<DeliveryOutcome, DeliveryError> {
+    let cfg = ntfy_config(&cfg.config_json, true)?;
+    let url = append_path(&cfg.server_url, &encoded_segment(cfg.topic.trim()));
+    let severity = message.alert.effective_severity();
+    let priority = cfg
+        .priority_map
+        .as_ref()
+        .and_then(|map| map.get(&severity))
+        .copied()
+        .unwrap_or(match severity {
+            Criticality::Low => 2,
+            Criticality::Medium => 3,
+            Criticality::High => 4,
+            Criticality::Critical => 5,
+        })
+        .clamp(1, 5);
+    let mut title = message.title();
+    title.retain(|c| !c.is_control());
+    let mut headers = vec![
+        ("Title".into(), title),
+        ("Priority".into(), priority.to_string()),
+    ];
+    let tags = message
+        .context
+        .tags
+        .iter()
+        .map(|tag| {
+            tag.chars()
+                .filter(|&c| c != ',' && !c.is_control())
+                .collect::<String>()
+        })
+        .filter(|tag| !tag.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(",");
+    if !tags.is_empty() {
+        headers.push(("Tags".into(), tags));
+    }
+    if let Some(token) = &cfg.token {
+        headers.push(("Authorization".into(), format!("Bearer {token}")));
+    }
+    send_http(
+        &url,
+        &headers,
+        HttpPayload::PostText(message.text()),
+        "ntfy notification",
+        tls,
+        &[
+            &url,
+            &cfg.server_url,
+            cfg.token.as_deref().unwrap_or_default(),
+        ],
+    )
+}
+
+fn matrix_html(body: &str) -> String {
+    let mut html = String::with_capacity(body.len());
+    for c in body.chars() {
+        match c {
+            '&' => html.push_str("&amp;"),
+            '<' => html.push_str("&lt;"),
+            '>' => html.push_str("&gt;"),
+            '"' => html.push_str("&quot;"),
+            '\'' => html.push_str("&#39;"),
+            '\n' => html.push_str("<br>"),
+            _ => html.push(c),
+        }
+    }
+    html
+}
+
+pub(super) fn send_matrix(
+    cfg: &NotificationConfig,
+    message: &AlertMessage<'_>,
+    delivery_id: Option<i64>,
+    tls: TlsTrustStore,
+) -> Result<DeliveryOutcome, DeliveryError> {
+    let cfg = matrix_config(&cfg.config_json, true)?;
+    let txn_id = match delivery_id {
+        Some(id) => format!("threatdeck-delivery-{id}"),
+        None => format!("threatdeck-test-{}", chrono::Utc::now().timestamp_millis()),
+    };
+    let room = encoded_segment(cfg.room_id.trim());
+    let url = append_path(
+        &cfg.homeserver_url,
+        &format!("_matrix/client/v3/rooms/{room}/send/m.room.message/{txn_id}"),
+    );
+    let body = message.text();
+    let payload = json!({
+        "msgtype": "m.text",
+        "body": body,
+        "format": "org.matrix.custom.html",
+        "formatted_body": matrix_html(&body),
+    });
+    let headers = [(
+        "Authorization".into(),
+        format!("Bearer {}", cfg.access_token),
+    )];
+    send_http(
+        &url,
+        &headers,
+        HttpPayload::PutJson(payload),
+        "Matrix notification",
+        tls,
+        &[&url, &cfg.homeserver_url, &cfg.access_token],
+    )
+}
+
 /// Sends an alert to a generic webhook.
 pub fn send_webhook(
     cfg: &NotificationConfig,
@@ -522,7 +967,7 @@ pub fn send_webhook(
     let payload = webhook_payload(alert, feed, keyword, context, trigger_kind);
 
     let mut secrets = Vec::new();
-    if from_env {
+    if from_env || has_credentials {
         push_secret(&mut secrets, &resolved_url);
         if let Some(token) = url_path_token(&parsed) {
             push_secret(&mut secrets, token);
@@ -532,10 +977,10 @@ pub fn send_webhook(
         push_secret(&mut secrets, value);
     }
 
-    post_json(
+    send_http(
         parsed.as_str(),
         &headers,
-        payload,
+        HttpPayload::PostJson(payload),
         "webhook notification",
         tls_trust_store,
         &secrets,
@@ -616,10 +1061,10 @@ pub fn send_discord(
         push_secret(&mut secrets, token);
     }
 
-    post_json(
+    send_http(
         parsed.as_str(),
         &[],
-        payload,
+        HttpPayload::PostJson(payload),
         "Discord notification",
         tls_trust_store,
         &secrets,
@@ -770,13 +1215,47 @@ fn severity_color(severity: Criticality) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::db::{Db, NotificationCreate};
     use crate::http::test_support::{response, spawn_one_shot_server, UntouchedListener};
     use crate::notify::{send_test_notification, NotificationIndicator};
     use chrono::Utc;
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{SocketAddr, TcpListener};
+    use std::thread;
+
+    pub(crate) fn spawn_capturing_server(
+        response: Vec<u8>,
+    ) -> (SocketAddr, thread::JoinHandle<(String, String)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut head).unwrap() > 0);
+            }
+            let len = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                .unwrap()
+                .1
+                .trim()
+                .parse::<usize>()
+                .unwrap();
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            stream.write_all(&response).unwrap();
+            (head, String::from_utf8(body).unwrap())
+        });
+        (addr, handle)
+    }
 
     /// A loopback port that refuses connections: the listener is dropped before
     /// the test dials it.
@@ -853,10 +1332,12 @@ mod tests {
     fn context() -> AlertNotificationContext {
         AlertNotificationContext {
             indicators: vec![NotificationIndicator {
-                indicator_type: "CVE".into(),
+                indicator_type: sentinel_ioc::IndicatorType::Cve,
                 value: "CVE-2025-0001".into(),
                 reputation: "Known Exploited".into(),
                 risk_score: Some(95),
+                stored_risk_score: Some(95),
+                enrichments: vec![],
             }],
             tags: vec!["ransomware".into(), "cisa-kev".into()],
         }
@@ -875,6 +1356,7 @@ mod tests {
             .expect("serialize webhook config"),
             enabled: true,
             min_criticality: Criticality::Low,
+            routing_json: None,
             created_at: Utc::now(),
         }
     }
@@ -890,6 +1372,7 @@ mod tests {
             .expect("serialize Discord config"),
             enabled: true,
             min_criticality: Criticality::Low,
+            routing_json: None,
             created_at: Utc::now(),
         }
     }
@@ -916,6 +1399,332 @@ mod tests {
             DeliveryTriggerKind::Alert,
             TlsTrustStore::Bundled,
         )
+    }
+
+    const NEW_CHANNELS: [NotificationChannel; 4] = [
+        NotificationChannel::Slack,
+        NotificationChannel::Teams,
+        NotificationChannel::Ntfy,
+        NotificationChannel::Matrix,
+    ];
+
+    fn configured(channel: NotificationChannel, endpoint: &str) -> NotificationConfig {
+        let config = match channel {
+            NotificationChannel::Slack | NotificationChannel::Teams => {
+                json!({"webhook_url":endpoint})
+            }
+            NotificationChannel::Ntfy => {
+                json!({"server_url":endpoint, "topic":"ops #1", "token":"secret-token"})
+            }
+            NotificationChannel::Matrix => {
+                json!({"homeserver_url":endpoint, "room_id":"!room:example.org", "access_token":"secret-token"})
+            }
+            _ => unreachable!(),
+        };
+        NotificationConfig {
+            id: 1,
+            name: channel.to_string(),
+            channel,
+            config_json: config.to_string(),
+            enabled: true,
+            min_criticality: Criticality::Low,
+            routing_json: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    fn deliver(
+        cfg: &NotificationConfig,
+        delivery_id: Option<i64>,
+    ) -> Result<DeliveryOutcome, DeliveryError> {
+        let mut alert = alert();
+        alert.content_snippet = "<script>&\"'".into();
+        let message = AlertMessage {
+            alert: &alert,
+            feed: &feed(),
+            keyword: &keyword(),
+            context: &context(),
+            trigger_kind: if delivery_id.is_some() {
+                DeliveryTriggerKind::Alert
+            } else {
+                DeliveryTriggerKind::Test
+            },
+        };
+        crate::notify::worker::dispatch_notification(
+            cfg,
+            &message,
+            delivery_id,
+            TlsTrustStore::Bundled,
+        )
+    }
+
+    fn header<'a>(head: &'a str, key: &str) -> &'a str {
+        head.lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .unwrap_or_else(|| panic!("missing {key} header"))
+            .1
+            .trim()
+    }
+
+    #[test]
+    fn slack_posts_block_kit_with_optional_overrides() {
+        let (addr, server) = spawn_capturing_server(response("200 OK", &[], "ok"));
+        std::env::set_var(
+            "THREATDECK_TEST_SLACK_HOOK",
+            format!("http://{addr}/services/T/B/token"),
+        );
+        let mut cfg = configured(NotificationChannel::Slack, "env:THREATDECK_TEST_SLACK_HOOK");
+        cfg.config_json = json!({
+            "webhook_url":"env:THREATDECK_TEST_SLACK_HOOK",
+            "channel":"#alerts", "username":"ThreatDeck"
+        })
+        .to_string();
+        diagnose_notification_config(&cfg).unwrap();
+        deliver(&cfg, None).unwrap();
+        let (head, body) = server.join().unwrap();
+        assert!(head.starts_with("POST /services/T/B/token "));
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["channel"], "#alerts");
+        assert_eq!(json["username"], "ThreatDeck");
+        let blocks = &json["blocks"];
+        assert_eq!(blocks[0]["type"], "header");
+        assert!(blocks[0]["text"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[TEST] "));
+        let fields = blocks[1]["fields"].as_array().unwrap();
+        for field in [
+            "Severity: Critical",
+            "Feed: Example Feed",
+            "Keyword: CVE",
+            "Alert ID: 7",
+            "Tags: ransomware, cisa-kev",
+            "Trigger: test",
+        ] {
+            assert!(fields.iter().any(|v| v["text"] == field), "{field}");
+        }
+        assert!(blocks[2]["text"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("<script>"));
+        assert_eq!(blocks[3]["text"]["text"], "IOCs: 1 CVE");
+        assert!(blocks[4]["text"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Known Exploited"));
+    }
+
+    #[test]
+    fn teams_posts_adaptive_card_with_facts_and_enrichment() {
+        let (addr, server) = spawn_capturing_server(response("200 OK", &[], "1"));
+        std::env::set_var(
+            "THREATDECK_TEST_TEAMS_HOOK",
+            format!("http://{addr}/webhook/secret"),
+        );
+        let cfg = configured(NotificationChannel::Teams, "env:THREATDECK_TEST_TEAMS_HOOK");
+        diagnose_notification_config(&cfg).unwrap();
+        deliver(&cfg, None).unwrap();
+        let (head, body) = server.join().unwrap();
+        assert!(head.starts_with("POST /webhook/secret "));
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["type"], "message");
+        let attachment = &json["attachments"][0];
+        assert_eq!(
+            attachment["contentType"],
+            "application/vnd.microsoft.card.adaptive"
+        );
+        let card = &attachment["content"];
+        assert_eq!(card["type"], "AdaptiveCard");
+        assert_eq!(card["version"], "1.4");
+        let body = &card["body"];
+        assert!(body[0]["text"].as_str().unwrap().starts_with("[TEST] "));
+        assert_eq!(body[1]["type"], "FactSet");
+        assert!(body[1]["facts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"title":"Severity","value":"Critical"})));
+        assert_eq!(body[2]["text"], "<script>&\"'");
+        assert!(body[3]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Known Exploited"));
+    }
+
+    #[test]
+    fn ntfy_posts_encoded_topic_with_safe_headers_and_priority_override() {
+        std::env::set_var("THREATDECK_TEST_NTFY_TOKEN", "ntfy-secret");
+        for (priority_map, expected) in [
+            (Value::Null, "5"),
+            (json!({"Critical": 2}), "2"),
+            (json!({"Critical":0}), "1"),
+            (json!({"Critical":9}), "5"),
+        ] {
+            let (addr, server) = spawn_capturing_server(response("200 OK", &[], ""));
+            let mut cfg = configured(NotificationChannel::Ntfy, "");
+            cfg.config_json = json!({
+                "server_url":format!("http://{addr}/prefix/"),
+                "topic":"ops #1", "token":"env:THREATDECK_TEST_NTFY_TOKEN",
+                "priority_map":priority_map
+            })
+            .to_string();
+            diagnose_notification_config(&cfg).unwrap();
+            let mut feed = feed();
+            feed.name = "Feed\r\nInjected: bad".into();
+            let mut context = context();
+            context.tags.push("x,\r\ny".into());
+            let message = AlertMessage {
+                alert: &alert(),
+                feed: &feed,
+                keyword: &keyword(),
+                context: &context,
+                trigger_kind: DeliveryTriggerKind::Test,
+            };
+            send_ntfy(&cfg, &message, TlsTrustStore::Bundled).unwrap();
+            let (head, body) = server.join().unwrap();
+            assert!(head.starts_with("POST /prefix/ops%20%231 "));
+            assert_eq!(
+                header(&head, "Title"),
+                "[TEST] ThreatDeck alert from FeedInjected: bad"
+            );
+            assert_eq!(header(&head, "Priority"), expected);
+            assert_eq!(header(&head, "Tags"), "ransomware,cisa-kev,xy");
+            assert_eq!(header(&head, "Authorization"), "Bearer ntfy-secret");
+            assert!(body.contains("CVE-2025-0001 seen in the wild"));
+            assert!(body.contains("Known Exploited"));
+        }
+    }
+
+    #[test]
+    fn matrix_put_encodes_room_escapes_html_and_reuses_delivery_transaction() {
+        std::env::set_var("THREATDECK_TEST_MATRIX_TOKEN", "matrix-secret");
+        for delivery_id in [Some(42), Some(42), None] {
+            let (addr, server) = spawn_capturing_server(response("200 OK", &[], "{}"));
+            std::env::set_var(
+                "THREATDECK_TEST_MATRIX_SERVER",
+                format!("http://{addr}/base/"),
+            );
+            let mut cfg = configured(NotificationChannel::Matrix, "");
+            cfg.config_json = json!({
+                "homeserver_url":"env:THREATDECK_TEST_MATRIX_SERVER",
+                "room_id":"!room:example.org","access_token":"env:THREATDECK_TEST_MATRIX_TOKEN"
+            })
+            .to_string();
+            diagnose_notification_config(&cfg).unwrap();
+            deliver(&cfg, delivery_id).unwrap();
+            let (head, body) = server.join().unwrap();
+            let txn = head
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .strip_prefix(
+                    "/base/_matrix/client/v3/rooms/%21room%3Aexample.org/send/m.room.message/",
+                )
+                .unwrap();
+            assert!(head.starts_with("PUT "));
+            match delivery_id {
+                Some(_) => assert_eq!(txn, "threatdeck-delivery-42"),
+                None => assert!(txn
+                    .strip_prefix("threatdeck-test-")
+                    .unwrap()
+                    .parse::<i64>()
+                    .is_ok()),
+            }
+            assert_eq!(header(&head, "Authorization"), "Bearer matrix-secret");
+            let json: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(json["msgtype"], "m.text");
+            assert_eq!(json["format"], "org.matrix.custom.html");
+            assert!(json["body"].as_str().unwrap().contains("<script>&\"'"));
+            let html = json["formatted_body"].as_str().unwrap();
+            assert!(!html.contains("<script>"));
+            assert!(html.contains("&lt;script&gt;&amp;&quot;&#39;"));
+        }
+    }
+
+    #[test]
+    fn new_channels_enforce_https_at_validation_and_delivery() {
+        for channel in NEW_CHANNELS {
+            let mut cfg = configured(channel, "http://example.invalid/secret-url");
+            assert!(validate_notification_config(channel, &cfg.config_json)
+                .unwrap_err()
+                .contains("HTTPS"));
+            assert!(diagnose_notification_config(&cfg)
+                .unwrap_err()
+                .contains("HTTPS"));
+            let error = deliver(&cfg, None).unwrap_err();
+            assert!(!error.retryable);
+            assert!(error.message.contains("HTTPS"));
+            assert!(!error.message.contains("secret-url"));
+            let mut config: Value = serde_json::from_str(&cfg.config_json).unwrap();
+            config["allow_insecure_http"] = json!(true);
+            cfg.config_json = config.to_string();
+            validate_notification_config(channel, &cfg.config_json).unwrap();
+            diagnose_notification_config(&cfg).unwrap();
+        }
+        for server in [
+            "http://user:password@example.invalid",
+            "http://example.invalid/?token=secret",
+        ] {
+            assert!(validate_notification_config(
+                NotificationChannel::Ntfy,
+                &json!({"server_url":server,"topic":"ops"}).to_string()
+            )
+            .is_err());
+        }
+        for topic in ["", " ", ".", "a/b", "a..b"] {
+            assert!(validate_notification_config(
+                NotificationChannel::Ntfy,
+                &json!({"server_url":"https://example.invalid","topic":topic}).to_string()
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn new_channel_diagnostics_check_missing_or_unsafe_environment_values() {
+        std::env::set_var(
+            "THREATDECK_TEST_BAD_SERVER",
+            "http://example.invalid/secret-path",
+        );
+        for channel in NEW_CHANNELS {
+            let mut cfg = configured(channel, "env:THREATDECK_TEST_BAD_SERVER");
+            if channel == NotificationChannel::Ntfy {
+                cfg.config_json = json!({"server_url":"https://example.invalid", "topic":"ops", "token":"env:THREATDECK_TEST_MISSING_NTFY"}).to_string();
+            }
+            validate_notification_config(channel, &cfg.config_json).unwrap();
+            let error = diagnose_notification_config(&cfg).unwrap_err();
+            assert!(!error.contains("secret-path"));
+            assert!(!error.contains("secret-token"));
+        }
+    }
+
+    #[test]
+    fn new_channels_refuse_redirects_and_redact_transport_and_status_failures() {
+        for channel in NEW_CHANNELS {
+            let addr = unreachable_loopback_addr();
+            let url = format!("http://{addr}/secret-url");
+            let error = deliver(&configured(channel, &url), None).unwrap_err();
+            assert!(error.retryable);
+            assert!(error.response_code.is_none());
+            for secret in ["secret-url", "secret-token", &url] {
+                assert!(!error.message.contains(secret));
+            }
+
+            for (code, retryable) in [(302, false), (401, false), (429, true), (503, true)] {
+                let (addr, server) = spawn_capturing_server(response(
+                    &format!("{code} Error"),
+                    &[("Location", "http://127.0.0.1:1/steal")],
+                    "secret-url Authorization: Bearer secret-token",
+                ));
+                let url = format!("http://{addr}/secret-url");
+                let error = deliver(&configured(channel, &url), None).unwrap_err();
+                assert_eq!(error.response_code, Some(code));
+                assert_eq!(error.retryable, retryable);
+                assert!(!error.message.contains("secret-url"));
+                assert!(!error.message.contains("secret-token"));
+                server.join().unwrap();
+            }
+        }
     }
 
     #[test]
@@ -1070,6 +1879,7 @@ mod tests {
                 config_json: cfg.config_json.clone(),
                 enabled: true,
                 min_criticality: Criticality::Low,
+                routing_json: None,
             })
             .expect("create notification");
         let stored_cfg = db
@@ -1131,6 +1941,7 @@ mod tests {
                 config_json: cfg.config_json.clone(),
                 enabled: true,
                 min_criticality: Criticality::Low,
+                routing_json: None,
             })
             .expect("create notification");
         let stored_cfg = db
@@ -1297,6 +2108,10 @@ mod tests {
             NotificationChannel::Email,
             NotificationChannel::Webhook,
             NotificationChannel::Discord,
+            NotificationChannel::Slack,
+            NotificationChannel::Teams,
+            NotificationChannel::Ntfy,
+            NotificationChannel::Matrix,
         ] {
             let template = default_config_template(channel);
             validate_notification_config(channel, &template)
@@ -1334,6 +2149,7 @@ mod tests {
             .to_string(),
             enabled: true,
             min_criticality: Criticality::Low,
+            routing_json: None,
             created_at: Utc::now(),
         };
         let error = diagnose_notification_config(&webhook_cfg).expect_err("missing env var");
@@ -1350,6 +2166,7 @@ mod tests {
             .to_string(),
             enabled: true,
             min_criticality: Criticality::Low,
+            routing_json: None,
             created_at: Utc::now(),
         };
         assert!(diagnose_notification_config(&discord_cfg)
@@ -1372,6 +2189,7 @@ mod tests {
             .to_string(),
             enabled: true,
             min_criticality: Criticality::Low,
+            routing_json: None,
             created_at: Utc::now(),
         };
         assert!(diagnose_notification_config(&email_cfg)
@@ -1499,10 +2317,12 @@ mod tests {
         let mut context = context();
         context.indicators = (0..40)
             .map(|index| NotificationIndicator {
-                indicator_type: "CVE".into(),
+                indicator_type: sentinel_ioc::IndicatorType::Cve,
                 value: format!("CVE-2025-{index:04}-{}", "V".repeat(500)),
                 reputation: "Known Exploited".into(),
                 risk_score: Some(95),
+                stored_risk_score: Some(95),
+                enrichments: vec![],
             })
             .collect();
 

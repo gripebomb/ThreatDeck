@@ -126,26 +126,30 @@ fn indicator_types_from_json(value: &str) -> Vec<IndicatorType> {
         .collect()
 }
 
-fn risk_score_from_enrichment(result: &sentinel_enrichment::EnrichmentResult) -> Option<i64> {
-    if let Some(score) = result.score {
-        return Some(i64::from(score).clamp(0, 100));
+/// Score a single result, both when storing it and when computing fresh risk for routing.
+pub(crate) fn risk_score_from_enrichment_fields(
+    score: Option<i64>,
+    verdict: Option<&str>,
+    reputation: Option<&str>,
+) -> Option<i64> {
+    if let Some(score) = score {
+        return Some(score.clamp(0, 100));
     }
 
-    let verdict = result.verdict.as_deref().unwrap_or("").to_ascii_lowercase();
-    if verdict.contains("known exploited") {
+    if verdict.is_some_and(|text| {
+        text.as_bytes()
+            .windows(b"known exploited".len())
+            .any(|part| part.eq_ignore_ascii_case(b"known exploited"))
+    }) {
         return Some(90);
     }
 
-    match result.reputation {
-        sentinel_enrichment::Reputation::KnownRansomware
-        | sentinel_enrichment::Reputation::KnownC2
-        | sentinel_enrichment::Reputation::KnownMalware
-        | sentinel_enrichment::Reputation::KnownPhishing
-        | sentinel_enrichment::Reputation::Malicious => Some(85),
-        sentinel_enrichment::Reputation::Suspicious => Some(60),
-        sentinel_enrichment::Reputation::KnownScanner => Some(25),
-        sentinel_enrichment::Reputation::Benign => Some(10),
-        sentinel_enrichment::Reputation::Unknown => None,
+    match reputation? {
+        "KnownRansomware" | "KnownC2" | "KnownMalware" | "KnownPhishing" | "Malicious" => Some(85),
+        "Suspicious" => Some(60),
+        "KnownScanner" => Some(25),
+        "Benign" => Some(10),
+        _ => None,
     }
 }
 
@@ -179,6 +183,18 @@ impl Db {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA busy_timeout = 5000;").unwrap();
         Self { conn }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execute_batch_for_tests(&self, sql: &str) {
+        self.conn.execute_batch(sql).unwrap();
+    }
+
+    pub(crate) fn with_immediate_transaction<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let value = f()?;
+        tx.commit()?;
+        Ok(value)
     }
 
     pub fn open(path: &Path) -> Result<Self> {
@@ -218,6 +234,7 @@ impl Db {
         let first_run = self.is_first_run_database()?;
         self.apply_catalog_updates()?;
         self.apply_enrichment_lease_migration()?;
+        self.apply_notifications_v2_migration()?;
         self.apply_notification_deliveries_migration()?;
         self.ensure_builtin_enrichment_providers()?;
         if first_run {
@@ -390,6 +407,68 @@ impl Db {
             )?;
         }
         Ok(())
+    }
+
+    fn apply_notifications_v2_migration(&self) -> Result<()> {
+        const MARK_V2: &str = "INSERT OR REPLACE INTO app_meta (key, value)
+                               VALUES ('notifications_schema_version', 'v2')";
+        let schema_state = || {
+            self.conn.query_row(
+                "SELECT instr(sql, '''Matrix''') > 0 AND instr(sql, 'routing_json') > 0,
+                        EXISTS (SELECT 1 FROM app_meta
+                                WHERE key = 'notifications_schema_version' AND value = 'v2')
+                 FROM sqlite_master WHERE type = 'table' AND name = 'notifications'",
+                [],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+            )
+        };
+        let (current, marked) = schema_state()?;
+        if current {
+            if !marked {
+                self.conn.execute(MARK_V2, [])?;
+            }
+            return Ok(());
+        }
+
+        // DROP TABLE would cascade to the outbox. SQLite ignores changes to
+        // foreign_keys inside transactions, so bracket the entire transaction.
+        self.conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let result = (|| -> Result<()> {
+            let tx =
+                rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            // A second process may have migrated while we waited for the lock.
+            if !schema_state()?.0 {
+                tx.execute_batch(
+                    "CREATE TABLE notifications_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL,
+                        channel TEXT NOT NULL CHECK(channel IN ('Email','Webhook','Discord','Slack','Teams','Ntfy','Matrix')),
+                        config_json TEXT NOT NULL,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        min_criticality TEXT NOT NULL DEFAULT 'Low' CHECK(min_criticality IN ('Low','Medium','High','Critical')),
+                        routing_json TEXT,
+                        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    );
+                    INSERT INTO notifications_new
+                        (id, name, channel, config_json, enabled, min_criticality, routing_json, created_at, updated_at)
+                    SELECT id, name, channel, config_json, enabled, min_criticality, NULL, created_at, created_at
+                    FROM notifications;
+                    UPDATE sqlite_sequence SET seq = (SELECT seq FROM sqlite_sequence WHERE name = 'notifications')
+                    WHERE name = 'notifications_new' AND seq < (SELECT seq FROM sqlite_sequence WHERE name = 'notifications');
+                    DROP TABLE notifications;
+                    ALTER TABLE notifications_new RENAME TO notifications;",
+                )?;
+            }
+            tx.execute(MARK_V2, [])?;
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                anyhow::bail!("foreign key violation after migrating notifications to v2");
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        result
     }
 
     /// Idempotent migration adding the delivery outbox table for notification
@@ -1208,6 +1287,29 @@ impl Db {
         stmt.query_row([id], Self::row_to_alert)
             .optional()
             .map_err(Into::into)
+    }
+
+    pub fn list_recent_open_alerts_for_indicator(
+        &self,
+        indicator_id: i64,
+        max_age_hours: i64,
+    ) -> Result<Vec<Alert>> {
+        let cutoff = Utc::now() - Duration::hours(max_age_hours.max(1));
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.feed_id, a.keyword_id, a.title, a.content_snippet, a.criticality,
+                    a.read, a.content_hash, a.detected_at, a.metadata_json, a.status, a.disposition,
+                    a.severity_override, a.confidence_score, a.owner, a.triage_notes,
+                    a.acknowledged_at, a.investigating_at, a.escalated_at, a.closed_at, a.closed_reason
+             FROM alert_indicators ai JOIN alerts a ON a.id = ai.alert_id
+             WHERE ai.indicator_id = ?1 AND a.status != 'Closed'
+               AND julianday(a.detected_at) >= julianday(?2)
+             ORDER BY julianday(a.detected_at) DESC, a.id DESC",
+        )?;
+        let rows = stmt.query_map(
+            params![indicator_id, cutoff.to_rfc3339()],
+            Self::row_to_alert,
+        )?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
     pub fn list_alerts(&self, filter: &AlertFilter) -> Result<Vec<AlertWithMeta>> {
@@ -2360,9 +2462,18 @@ impl Db {
         priority: i64,
     ) -> Result<i64> {
         self.conn.execute(
-            "INSERT OR IGNORE INTO enrichment_jobs
-                (indicator_id, provider_id, status, priority)
-             VALUES (?1, ?2, 'pending', ?3)",
+            "INSERT INTO enrichment_jobs (indicator_id, provider_id, status, priority)
+             VALUES (?1, ?2, 'pending', ?3)
+             ON CONFLICT(indicator_id, provider_id) DO UPDATE SET
+                status = 'pending', priority = excluded.priority, attempt_count = 0,
+                next_attempt_at = CURRENT_TIMESTAMP, last_attempt_at = NULL,
+                lease_expires_at = NULL, error_message = NULL, updated_at = CURRENT_TIMESTAMP
+             WHERE enrichment_jobs.status = 'succeeded'
+               AND NOT EXISTS (
+                   SELECT 1 FROM enrichment_results
+                   WHERE indicator_id = ?1 AND provider_id = ?2 AND status = 'succeeded'
+                     AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
+               )",
             params![indicator_id, provider_id, priority],
         )?;
         self.conn
@@ -2372,6 +2483,14 @@ impl Db {
                 |row| row.get(0),
             )
             .map_err(Into::into)
+    }
+
+    pub fn get_enrichment_provider_map(&self) -> Result<HashMap<i64, (String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, provider_type FROM enrichment_providers")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
     pub fn queue_enrichment_jobs_for_indicators(&self, indicator_ids: &[i64]) -> Result<Vec<i64>> {
@@ -2457,8 +2576,9 @@ impl Db {
             self.conn.execute(&insert_sql, &*param_refs)?;
         }
 
-        // Remove candidate pairs that already have a fresh enrichment result.
-        self.conn.execute(
+        // Keep the freshness check and reactivation atomic with provider completion.
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute(
             "DELETE FROM tmp_enrichment_candidates
              WHERE EXISTS (
                  SELECT 1 FROM enrichment_results r
@@ -2470,12 +2590,19 @@ impl Db {
             [],
         )?;
 
-        // Insert jobs for remaining candidates.
-        self.conn.execute(
-            "INSERT OR IGNORE INTO enrichment_jobs (indicator_id, provider_id, status, priority)
-             SELECT indicator_id, provider_id, 'pending', 100 FROM tmp_enrichment_candidates",
+        // WHERE true disambiguates SQLite's UPSERT clause from a JOIN condition.
+        tx.execute(
+            "INSERT INTO enrichment_jobs (indicator_id, provider_id, status, priority)
+             SELECT indicator_id, provider_id, 'pending', 100 FROM tmp_enrichment_candidates
+             WHERE true
+             ON CONFLICT(indicator_id, provider_id) DO UPDATE SET
+                status = 'pending', priority = excluded.priority, attempt_count = 0,
+                next_attempt_at = CURRENT_TIMESTAMP, last_attempt_at = NULL,
+                lease_expires_at = NULL, error_message = NULL, updated_at = CURRENT_TIMESTAMP
+             WHERE enrichment_jobs.status = 'succeeded'",
             [],
         )?;
+        tx.commit()?;
 
         // Resolve job IDs in one query.
         let mut id_stmt = self.conn.prepare(
@@ -2746,6 +2873,7 @@ impl Db {
         provider_id: i64,
         result: &sentinel_enrichment::EnrichmentResult,
     ) -> Result<i64> {
+        let reputation = format!("{:?}", result.reputation);
         self.conn.execute(
             "INSERT INTO enrichment_results
                 (indicator_id, provider_id, status, reputation, score, verdict, summary, raw_json, expires_at)
@@ -2753,7 +2881,7 @@ impl Db {
             params![
                 indicator_id,
                 provider_id,
-                format!("{:?}", result.reputation),
+                reputation,
                 result.score,
                 result.verdict,
                 result.summary,
@@ -2761,7 +2889,11 @@ impl Db {
                 result.expires_at.map(|dt| dt.to_rfc3339()),
             ],
         )?;
-        if let Some(risk_score) = risk_score_from_enrichment(result) {
+        if let Some(risk_score) = risk_score_from_enrichment_fields(
+            result.score.map(i64::from),
+            result.verdict.as_deref(),
+            Some(&reputation),
+        ) {
             self.update_indicator_risk_score(indicator_id, risk_score)?;
         }
         Ok(self.conn.last_insert_rowid())
@@ -2781,28 +2913,36 @@ impl Db {
         Ok(())
     }
 
+    fn latest_enrichment_statement(&self, count: usize) -> Result<rusqlite::Statement<'_>> {
+        let placeholders = std::iter::repeat_n("?", count)
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "WITH ranked AS (
+                SELECT id, ROW_NUMBER() OVER (
+                    PARTITION BY indicator_id, provider_id
+                    ORDER BY julianday(fetched_at) DESC, id DESC
+                ) AS rn
+                FROM enrichment_results
+                WHERE indicator_id IN ({placeholders})
+                  AND status = 'succeeded'
+                  AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
+             )
+             SELECT er.id, er.indicator_id, er.provider_id, er.status, er.reputation,
+                    er.score, er.verdict, er.summary, er.raw_json, er.fetched_at,
+                    er.expires_at, er.created_at, er.updated_at
+             FROM ranked JOIN enrichment_results er ON er.id = ranked.id
+             WHERE ranked.rn = 1
+             ORDER BY er.indicator_id, julianday(er.fetched_at) DESC, er.id DESC"
+        );
+        Ok(self.conn.prepare(&sql)?)
+    }
+
     pub fn get_latest_enrichment_results(
         &self,
         indicator_id: i64,
     ) -> Result<Vec<EnrichmentResultRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT er.id, er.indicator_id, er.provider_id, er.status, er.reputation,
-                    er.score, er.verdict, er.summary, er.raw_json, er.fetched_at,
-                    er.expires_at, er.created_at, er.updated_at
-             FROM enrichment_results er
-             JOIN (
-                SELECT provider_id, MAX(fetched_at) AS fetched_at
-                FROM enrichment_results
-                WHERE indicator_id = ?1
-                  AND status = 'succeeded'
-                  AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
-                GROUP BY provider_id
-             ) latest ON latest.provider_id = er.provider_id AND latest.fetched_at = er.fetched_at
-             WHERE er.indicator_id = ?1
-               AND er.status = 'succeeded'
-               AND (er.expires_at IS NULL OR julianday(er.expires_at) > julianday('now'))
-             ORDER BY er.fetched_at DESC",
-        )?;
+        let mut stmt = self.latest_enrichment_statement(1)?;
         let rows = stmt.query_map([indicator_id], Self::row_to_enrichment_result)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
@@ -2817,36 +2957,9 @@ impl Db {
         if indicator_ids.is_empty() {
             return Ok(results);
         }
-        let placeholders = vec!["?"; indicator_ids.len()].join(",");
-        let sql = format!(
-            "SELECT er.id, er.indicator_id, er.provider_id, er.status, er.reputation,
-                    er.score, er.verdict, er.summary, er.raw_json, er.fetched_at,
-                    er.expires_at, er.created_at, er.updated_at
-             FROM enrichment_results er
-             JOIN (
-                SELECT indicator_id, provider_id, MAX(fetched_at) AS fetched_at
-                FROM enrichment_results
-                WHERE indicator_id IN ({placeholders})
-                  AND status = 'succeeded'
-                  AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
-                GROUP BY indicator_id, provider_id
-             ) latest
-               ON latest.indicator_id = er.indicator_id
-              AND latest.provider_id = er.provider_id
-              AND latest.fetched_at = er.fetched_at
-             WHERE er.indicator_id IN ({placeholders})
-               AND er.status = 'succeeded'
-               AND (er.expires_at IS NULL OR julianday(er.expires_at) > julianday('now'))
-             ORDER BY er.indicator_id, er.fetched_at DESC"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let params: Vec<&dyn rusqlite::ToSql> = indicator_ids
-            .iter()
-            .map(|id| id as &dyn rusqlite::ToSql)
-            .chain(indicator_ids.iter().map(|id| id as &dyn rusqlite::ToSql))
-            .collect();
+        let mut stmt = self.latest_enrichment_statement(indicator_ids.len())?;
         let rows = stmt.query_map(
-            rusqlite::params_from_iter(params),
+            rusqlite::params_from_iter(indicator_ids),
             Self::row_to_enrichment_result,
         )?;
         for row in rows {
@@ -3053,6 +3166,18 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn get_alert_effective_tags(&self, alert_id: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name FROM tags WHERE id IN (
+                SELECT tag_id FROM alert_tags WHERE alert_id = ?1
+                UNION SELECT tag_id FROM feed_tags WHERE feed_id = (SELECT feed_id FROM alerts WHERE id = ?1)
+                UNION SELECT tag_id FROM keyword_tags WHERE keyword_id = (SELECT keyword_id FROM alerts WHERE id = ?1)
+             ) ORDER BY name",
+        )?;
+        let rows = stmt.query_map([alert_id], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
     pub fn assign_tag_to_feed(&self, feed_id: i64, tag_id: i64) -> Result<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO feed_tags (feed_id, tag_id) VALUES (?1, ?2)",
@@ -3131,14 +3256,15 @@ impl Db {
 
     pub fn create_notification(&self, cfg: &NotificationCreate) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO notifications (name, channel, config_json, enabled, min_criticality)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO notifications (name, channel, config_json, enabled, min_criticality, routing_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 cfg.name,
                 format!("{:?}", cfg.channel),
                 cfg.config_json,
                 cfg.enabled as i64,
-                format!("{:?}", cfg.min_criticality)
+                cfg.min_criticality.to_string(),
+                cfg.routing_json,
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -3146,7 +3272,8 @@ impl Db {
 
     pub fn list_notifications(&self) -> Result<Vec<NotificationConfig>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, channel, config_json, enabled, min_criticality, created_at FROM notifications ORDER BY name"
+            "SELECT id, name, channel, config_json, enabled, min_criticality, created_at, routing_json
+             FROM notifications ORDER BY name",
         )?;
         let rows = stmt.query_map([], Self::row_to_notification)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -3159,14 +3286,18 @@ impl Db {
                 channel = COALESCE(?2, channel),
                 config_json = COALESCE(?3, config_json),
                 enabled = COALESCE(?4, enabled),
-                min_criticality = COALESCE(?5, min_criticality)
-             WHERE id = ?6",
+                min_criticality = COALESCE(?5, min_criticality),
+                routing_json = CASE WHEN ?6 THEN ?7 ELSE routing_json END,
+                updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?8",
             params![
                 cfg.name.as_ref(),
                 cfg.channel.map(|c| format!("{:?}", c)),
                 cfg.config_json.as_ref(),
                 cfg.enabled.map(|v| v as i64),
-                cfg.min_criticality.map(|c| format!("{:?}", c)),
+                cfg.min_criticality.map(|c| c.to_string()),
+                cfg.routing_json.is_some(),
+                cfg.routing_json.as_ref().and_then(Option::as_deref),
                 id
             ],
         )?;
@@ -3190,13 +3321,14 @@ impl Db {
             config_json: row.get(3)?,
             enabled: row.get::<_, i64>(4)? != 0,
             min_criticality: Criticality::from(min_crit_str.as_str()),
-            created_at: parse_ts(&created).unwrap_or_else(Utc::now),
+            created_at: parse_db_datetime(&created).unwrap_or_else(Utc::now),
+            routing_json: row.get(7)?,
         })
     }
 
     pub fn get_notification(&self, id: i64) -> Result<Option<NotificationConfig>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, channel, config_json, enabled, min_criticality, created_at
+            "SELECT id, name, channel, config_json, enabled, min_criticality, created_at, routing_json
              FROM notifications WHERE id = ?1",
         )?;
         stmt.query_row([id], Self::row_to_notification)
@@ -3217,7 +3349,7 @@ impl Db {
             }
         }
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, channel, config_json, enabled, min_criticality, created_at
+            "SELECT id, name, channel, config_json, enabled, min_criticality, created_at, routing_json
              FROM notifications WHERE LOWER(name) = LOWER(?1) ORDER BY id ASC LIMIT 1",
         )?;
         stmt.query_row([trimmed], Self::row_to_notification)
@@ -3271,10 +3403,39 @@ impl Db {
         })
     }
 
-    /// Enqueue a delivery row. Alert-triggered rows are deduplicated on
-    /// `(alert_id, notification_id)` via the partial unique index, so a second
-    /// enqueue returns `Ok(None)`. Non-alert rows (test/enrichment) always
-    /// insert.
+    pub fn mark_indicator_notification_pending(&self, indicator_id: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO app_meta (key, value)
+             VALUES ('pending_enrichment_notify_indicators', json_array(?1))
+             ON CONFLICT(key) DO UPDATE SET value = json_insert(app_meta.value, '$[#]', ?1)
+             WHERE NOT EXISTS (SELECT 1 FROM json_each(app_meta.value) WHERE value = ?1)",
+            [indicator_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_indicator_notification_pending(&self, indicator_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE app_meta SET value = (
+                SELECT json_group_array(value) FROM json_each(app_meta.value) WHERE value != ?1
+             ) WHERE key = 'pending_enrichment_notify_indicators'",
+            [indicator_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pending_notification_indicators(&self) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT pending.value FROM app_meta, json_each(app_meta.value) pending
+             WHERE app_meta.key = 'pending_enrichment_notify_indicators'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    /// Initial alert and Stage 2 enrichment deliveries both supply `Some(alert_id)`.
+    /// The unique `(alert_id, notification_id)` index returns `Ok(None)` on a
+    /// duplicate across either stage. Rows without an alert (tests) always insert.
     pub fn enqueue_notification_delivery(
         &self,
         notification_id: i64,
@@ -3529,6 +3690,13 @@ impl Db {
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn has_pending_notification_deliveries(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare("SELECT 1 FROM notification_deliveries WHERE status = 'pending' LIMIT 1")?
+            .exists([])?)
     }
 
     pub fn list_notification_deliveries(
@@ -6139,6 +6307,7 @@ mod tests {
             config_json: "{}".into(),
             enabled,
             min_criticality: Criticality::Low,
+            routing_json: None,
         })
         .unwrap()
     }
@@ -6181,6 +6350,269 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+
+    fn legacy_notification_db() -> Db {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                channel TEXT NOT NULL CHECK(channel IN ('Email','Webhook','Discord')),
+                config_json TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                min_criticality TEXT NOT NULL DEFAULT 'Low' CHECK(min_criticality IN ('Low','Medium','High','Critical')),
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+             );
+             INSERT INTO notifications VALUES
+                (15, 'Legacy', 'Discord', '{}', 0, 'High', '2024-01-02 03:04:05'),
+                (20, 'Removed', 'Email', '{}', 1, 'Low', CURRENT_TIMESTAMP);
+             DELETE FROM notifications WHERE id = 20;",
+        )
+        .unwrap();
+        // Populate the unchanged v0.6.1 outbox before init_schema can migrate the parent.
+        conn.execute_batch(include_str!("schema.sql")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO notification_deliveries
+                (id, notification_id, trigger_kind, status, attempt_count, response_code)
+             VALUES (73, 15, 'test', 'sent', 1, 204);",
+        )
+        .unwrap();
+        Db { conn }
+    }
+
+    #[test]
+    fn legacy_notifications_rebuild_preserves_outbox_and_accepts_all_new_channels() {
+        let db = legacy_notification_db();
+        db.init_schema().unwrap();
+        let legacy = db.get_notification(15).unwrap().unwrap();
+        assert_eq!(legacy.channel, NotificationChannel::Discord);
+        assert_eq!(legacy.name, "Legacy");
+        assert_eq!(legacy.config_json, "{}");
+        assert_eq!(legacy.min_criticality, Criticality::High);
+        assert!(!legacy.enabled);
+        assert_eq!(legacy.routing_json, None);
+        assert_eq!(legacy.parsed_routing().unwrap().summary(), "All");
+        assert_eq!(legacy.created_at, parse_ts("2024-01-02 03:04:05").unwrap());
+        assert!(db
+            .conn
+            .prepare("SELECT 1 FROM notifications WHERE id = 15 AND updated_at = created_at")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        assert!(db.conn.prepare("SELECT 1 FROM app_meta WHERE key = 'notifications_schema_version' AND value = 'v2'").unwrap().exists([]).unwrap());
+
+        let routing = r#"{"require_cisa_kev":true,"require_any_tags":["X"],"match_mode":"any"}"#;
+        for channel in [
+            NotificationChannel::Slack,
+            NotificationChannel::Teams,
+            NotificationChannel::Ntfy,
+            NotificationChannel::Matrix,
+        ] {
+            let id = db
+                .create_notification(&NotificationCreate {
+                    name: channel.to_string(),
+                    channel,
+                    config_json: crate::notify::default_config_template(channel),
+                    enabled: true,
+                    routing_json: Some(routing.into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(id > 20);
+            let cfg = db
+                .get_notification_by_name_or_id(&channel.to_string())
+                .unwrap()
+                .unwrap();
+            assert_eq!(cfg.channel, channel);
+            assert_eq!(cfg.routing_json.as_deref(), Some(routing));
+            assert_eq!(cfg.parsed_routing().unwrap().summary(), "tag:X | KEV");
+        }
+        db.init_schema().unwrap();
+        let configs = db.list_notifications().unwrap();
+        assert_eq!(configs.len(), 5);
+        for cfg in configs.iter().filter(|cfg| cfg.id != 15) {
+            assert_eq!(cfg.routing_json.as_deref(), Some(routing));
+        }
+        assert!(!db
+            .conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        let rows = db.list_notification_deliveries(Some(15), 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 73);
+        assert_eq!(rows[0].notification_name.as_deref(), Some("Legacy"));
+        assert_eq!(rows[0].response_code, Some(204));
+        assert_eq!(rows[0].status, DeliveryStatus::Sent);
+        db.delete_notification(15).unwrap();
+        assert!(db
+            .list_notification_deliveries(None, 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn notification_foreign_key_violation_rolls_back_rebuild_and_version() {
+        let db = legacy_notification_db();
+        db.conn
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO notification_deliveries (notification_id, status) VALUES (99, 'pending');
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+        let error = db.init_schema().unwrap_err();
+        assert!(error.to_string().contains("foreign key violation"));
+        let has_v2 = || {
+            db.conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM app_meta
+                                    WHERE key = 'notifications_schema_version' AND value = 'v2'),
+                            EXISTS (SELECT 1 FROM pragma_table_info('notifications')
+                                    WHERE name = 'routing_json')",
+                    [],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(has_v2(), (false, false));
+        assert_eq!(
+            db.conn
+                .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        db.conn
+            .execute(
+                "DELETE FROM notification_deliveries WHERE notification_id = 99",
+                [],
+            )
+            .unwrap();
+        db.init_schema().unwrap();
+        assert_eq!(has_v2(), (true, true));
+        assert_eq!(delivery_status(&db, 73), "sent");
+    }
+
+    #[test]
+    fn failed_notification_rebuild_restores_foreign_keys() {
+        let db = legacy_notification_db();
+        db.conn
+            .execute_batch("CREATE TABLE notifications_new (id INTEGER);")
+            .unwrap();
+        assert!(db.init_schema().is_err());
+        assert_eq!(delivery_status(&db, 73), "sent");
+        db.delete_notification(15).unwrap();
+        assert!(db
+            .list_notification_deliveries(None, 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn notification_routing_updates_preserve_set_and_clear() {
+        let db = Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+        let id = create_test_notification(&db, "Ops", true);
+        let routing = r#"{"min_risk_score":80}"#;
+        for (update, expected) in [
+            (Some(Some(routing.to_string())), Some(routing)),
+            (None, Some(routing)),
+            (Some(None), None),
+        ] {
+            db.update_notification(
+                id,
+                &NotificationUpdate {
+                    enabled: Some(false),
+                    routing_json: update,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                db.get_notification(id)
+                    .unwrap()
+                    .unwrap()
+                    .routing_json
+                    .as_deref(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn effective_tags_combine_direct_feed_and_keyword_tags() {
+        let db = Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+        let id = create_test_alert(&db, "tags");
+        let alert = db.get_alert(id).unwrap().unwrap();
+        let tag = |name: &str| {
+            db.create_tag(&TagCreate {
+                name: name.into(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let shared = tag("Zulu");
+        db.assign_tag_to_feed(alert.feed_id, shared).unwrap();
+        db.assign_tag_to_keyword(alert.keyword_id, shared).unwrap();
+        db.assign_tag_to_keyword(alert.keyword_id, tag("Alpha"))
+            .unwrap();
+        db.assign_tag_to_alert(id, tag("Bravo")).unwrap();
+        db.assign_tag_to_feed(alert.feed_id, tag("Charlie"))
+            .unwrap();
+        assert_eq!(
+            db.get_alert_effective_tags(id).unwrap(),
+            ["Alpha", "Bravo", "Charlie", "Zulu"]
+        );
+    }
+
+    #[test]
+    fn recent_open_indicator_alerts_exclude_closed_unlinked_and_old_alerts() {
+        let db = Db::new_in_memory_for_tests();
+        db.init_schema().unwrap();
+        let (indicator, provider) = seed_indicator_and_provider(&db);
+        assert_eq!(
+            db.get_enrichment_provider_map().unwrap()[&provider],
+            ("lease-test-provider".into(), "lease_test".into())
+        );
+        let first = create_test_alert(&db, "first");
+        let second = create_test_alert(&db, "second");
+        let closed = create_test_alert(&db, "closed");
+        let old = create_test_alert(&db, "old");
+        create_test_alert(&db, "unlinked");
+        for id in [first, second, closed, old] {
+            db.link_indicator_to_alert(id, indicator).unwrap();
+        }
+        db.conn
+            .execute(
+                "UPDATE alerts SET status = 'Closed' WHERE id = ?1",
+                [closed],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE alerts SET detected_at = datetime('now', '-2 hours') WHERE id = ?1",
+                [old],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE alerts SET detected_at = CURRENT_TIMESTAMP WHERE id IN (?1, ?2)",
+                [first, second],
+            )
+            .unwrap();
+        let ids = |hours| {
+            db.list_recent_open_alerts_for_indicator(indicator, hours)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(0), [second, first]);
+        assert_eq!(ids(3), [second, first, old]);
     }
 
     #[test]
@@ -6904,6 +7336,7 @@ pub struct NotificationCreate {
     pub config_json: String,
     pub enabled: bool,
     pub min_criticality: Criticality,
+    pub routing_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -6913,6 +7346,8 @@ pub struct NotificationUpdate {
     pub config_json: Option<String>,
     pub enabled: Option<bool>,
     pub min_criticality: Option<Criticality>,
+    /// None leaves routing unchanged; Some(None) clears the stored rules.
+    pub routing_json: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone)]

@@ -83,9 +83,17 @@ _Avoid_: Task, work item
 ### Organization
 
 **Tag**:
-A user-created color-coded label that can be attached to a `Feed`, `Keyword`, or `Alert`. Used for filtering, not for routing.
+A user-created color-coded label attached to a `Feed`, `Keyword`, or `Alert`. Notification routing uses the combined set of tags from all three.
 _Avoid_: Label, category
 
 **NotificationConfig**:
-A configured outbound channel (`Email`, `Webhook`, `Discord`) with a `min_criticality` threshold below which `Alert`s are not sent.
+A configured outbound channel (`Email`, `Webhook`, `Discord`, `Slack`, `Teams`, `Ntfy`, or `Matrix`) with a minimum `Criticality` and optional `NotificationRouting` rules.
 _Avoid_: Sink, notifier, alert target
+
+**NotificationRouting**:
+Rules that narrow which `Alert`s qualify for a `NotificationConfig` by tag, feed, keyword, or indicator enrichment. `All` requires both active tag and enrichment groups to match; `Any` requires at least one. Exclusions always apply.
+_Avoid_: Subscription, trigger
+
+**NotificationDelivery**:
+One outbound notification for an `Alert` and a `NotificationConfig`, or a synthetic test without an alert. Its delivery history tracks attempts, retries, and the final outcome.
+_Avoid_: Attempt, message, job

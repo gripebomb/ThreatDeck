@@ -56,6 +56,10 @@ pub enum CommandId {
     NotifyTestDiscord,
     NotifyTestWebhook,
     NotifyTestEmail,
+    NotifyTestSlack,
+    NotifyTestTeams,
+    NotifyTestNtfy,
+    NotifyTestMatrix,
     NotifyOpenSettings,
     NotifyTestSelected,
     NotifyProcessPending,
@@ -103,6 +107,10 @@ pub enum NotificationRouteKind {
     Discord,
     Webhook,
     Email,
+    Slack,
+    Teams,
+    Ntfy,
+    Matrix,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +167,10 @@ pub enum AppAction {
     NotifyTestDiscord,
     NotifyTestWebhook,
     NotifyTestEmail,
+    NotifyTestSlack,
+    NotifyTestTeams,
+    NotifyTestNtfy,
+    NotifyTestMatrix,
     NotifyTestSelected,
     NotifyProcessPending,
 }

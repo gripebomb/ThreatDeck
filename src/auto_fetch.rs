@@ -767,6 +767,7 @@ mod tests {
             .to_string(),
             enabled: true,
             min_criticality: Criticality::Low,
+            routing_json: None,
         })
         .expect("create webhook notification");
 

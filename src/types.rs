@@ -120,6 +120,10 @@ pub enum NotificationChannel {
     Email,
     Webhook,
     Discord,
+    Slack,
+    Teams,
+    Ntfy,
+    Matrix,
 }
 
 impl std::fmt::Display for NotificationChannel {
@@ -128,6 +132,10 @@ impl std::fmt::Display for NotificationChannel {
             NotificationChannel::Email => write!(f, "Email"),
             NotificationChannel::Webhook => write!(f, "Webhook"),
             NotificationChannel::Discord => write!(f, "Discord"),
+            NotificationChannel::Slack => write!(f, "Slack"),
+            NotificationChannel::Teams => write!(f, "Teams"),
+            NotificationChannel::Ntfy => write!(f, "Ntfy"),
+            NotificationChannel::Matrix => write!(f, "Matrix"),
         }
     }
 }
@@ -138,6 +146,10 @@ impl From<&str> for NotificationChannel {
             "email" => NotificationChannel::Email,
             "webhook" => NotificationChannel::Webhook,
             "discord" => NotificationChannel::Discord,
+            "slack" => NotificationChannel::Slack,
+            "teams" => NotificationChannel::Teams,
+            "ntfy" => NotificationChannel::Ntfy,
+            "matrix" => NotificationChannel::Matrix,
             _ => NotificationChannel::Webhook,
         }
     }
@@ -396,7 +408,187 @@ pub struct NotificationConfig {
     pub config_json: String,
     pub enabled: bool,
     pub min_criticality: Criticality,
+    #[serde(default)]
+    pub routing_json: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+impl NotificationConfig {
+    pub fn parsed_routing(&self) -> Result<NotificationRouting, serde_json::Error> {
+        match self.routing_json.as_deref() {
+            Some(json) => NotificationRouting::from_json(json),
+            None => Ok(NotificationRouting::default()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RoutingMatchMode {
+    #[default]
+    #[serde(alias = "all", alias = "ALL")]
+    All,
+    #[serde(alias = "any", alias = "ANY")]
+    Any,
+}
+
+impl std::fmt::Display for RoutingMatchMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::All => "All",
+            Self::Any => "Any",
+        })
+    }
+}
+
+impl From<&str> for RoutingMatchMode {
+    fn from(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("any") {
+            Self::Any
+        } else {
+            Self::All
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationRouting {
+    pub require_any_tags: Vec<String>,
+    pub require_all_tags: Vec<String>,
+    pub exclude_tags: Vec<String>,
+    pub feed_ids: Vec<i64>,
+    pub keyword_ids: Vec<i64>,
+    pub require_cisa_kev: bool,
+    pub min_risk_score: Option<i64>,
+    pub reputations: Vec<String>,
+    pub indicator_types: Vec<String>,
+    pub match_mode: RoutingMatchMode,
+}
+
+impl NotificationRouting {
+    pub fn from_json(raw: &str) -> Result<Self, serde_json::Error> {
+        // Derived struct deserialization also accepts positional arrays, including
+        // an empty array which would otherwise default to an unrestricted route.
+        let value: serde_json::Value = serde_json::from_str(raw)?;
+        if !value.is_object() {
+            return Err(serde::de::Error::custom(
+                "routing configuration must be a JSON object",
+            ));
+        }
+        serde_json::from_value(value)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_tag_predicates()
+            && !self.has_enrichment_predicates()
+            && self.exclude_tags.is_empty()
+            && self.feed_ids.is_empty()
+            && self.keyword_ids.is_empty()
+    }
+
+    /// Positive tag group only: exclusions always apply, even in Any mode.
+    pub fn has_tag_predicates(&self) -> bool {
+        !self.require_any_tags.is_empty() || !self.require_all_tags.is_empty()
+    }
+
+    pub fn has_enrichment_predicates(&self) -> bool {
+        self.require_cisa_kev
+            || self.min_risk_score.is_some()
+            || !self.reputations.is_empty()
+            || !self.indicator_types.is_empty()
+    }
+
+    pub fn summary(&self) -> String {
+        if self.is_empty() {
+            return "All".into();
+        }
+        let mut tags = Vec::new();
+        if !self.require_any_tags.is_empty() {
+            tags.push(format!("tag:{}", self.require_any_tags.join(",")));
+        }
+        if !self.require_all_tags.is_empty() {
+            tags.push(format!("tags:{}", self.require_all_tags.join("+")));
+        }
+        let mut enrichment = Vec::new();
+        if self.require_cisa_kev {
+            enrichment.push("KEV".into());
+        }
+        if let Some(score) = self.min_risk_score {
+            enrichment.push(format!("risk>={score}"));
+        }
+        if !self.reputations.is_empty() {
+            enrichment.push(format!("rep:{}", self.reputations.join(",")));
+        }
+        if !self.indicator_types.is_empty() {
+            enrichment.push(format!("type:{}", self.indicator_types.join(",")));
+        }
+
+        let mut parts = if self.match_mode == RoutingMatchMode::Any
+            && !tags.is_empty()
+            && !enrichment.is_empty()
+        {
+            let group = |mut atoms: Vec<String>| match atoms.len() {
+                1 => atoms.pop().unwrap(),
+                _ => format!("({})", atoms.join(" & ")),
+            };
+            let positive = format!("{} | {}", group(tags), group(enrichment));
+            if self.exclude_tags.is_empty()
+                && self.feed_ids.is_empty()
+                && self.keyword_ids.is_empty()
+            {
+                return positive;
+            }
+            vec![format!("({positive})")]
+        } else {
+            tags.extend(enrichment);
+            tags
+        };
+        if !self.exclude_tags.is_empty() {
+            parts.push(format!("-tag:{}", self.exclude_tags.join(",")));
+        }
+        for (prefix, ids) in [("feed", &self.feed_ids), ("kw", &self.keyword_ids)] {
+            if !ids.is_empty() {
+                let ids = ids.iter().map(i64::to_string).collect::<Vec<_>>();
+                parts.push(format!("{prefix}:{}", ids.join(",")));
+            }
+        }
+        parts.join(" & ")
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    #[test]
+    fn summary_groups_positive_predicates_and_keeps_hard_filters_mandatory() {
+        let mut route = NotificationRouting {
+            require_any_tags: vec!["Ransomware".into()],
+            require_cisa_kev: true,
+            min_risk_score: Some(90),
+            exclude_tags: vec!["Internal".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            route.summary(),
+            "tag:Ransomware & KEV & risk>=90 & -tag:Internal"
+        );
+        route.match_mode = RoutingMatchMode::Any;
+        assert_eq!(
+            route.summary(),
+            "(tag:Ransomware | (KEV & risk>=90)) & -tag:Internal"
+        );
+        route.require_any_tags.clear();
+        assert_eq!(route.summary(), "KEV & risk>=90 & -tag:Internal");
+        route.require_any_tags.push("APT".into());
+        route.require_all_tags = vec!["Ops".into(), "EU".into()];
+        route.feed_ids.push(2);
+        route.keyword_ids.push(3);
+        assert_eq!(
+            route.summary(),
+            "((tag:APT & tags:Ops+EU) | (KEV & risk>=90)) & -tag:Internal & feed:2 & kw:3"
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -661,6 +853,45 @@ pub struct DiscordConfig {
     pub webhook_url: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlackConfig {
+    pub webhook_url: String,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamsConfig {
+    pub webhook_url: String,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NtfyConfig {
+    pub server_url: String,
+    pub topic: String,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub priority_map: Option<HashMap<Criticality, u8>>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatrixConfig {
+    pub homeserver_url: String,
+    pub room_id: String,
+    pub access_token: String,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
 // ── Stats ───────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Default)]
@@ -706,13 +937,23 @@ pub struct TagForm {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NotificationForm {
     pub name: String,
     pub channel: NotificationChannel,
     pub config_json: String,
     pub enabled: bool,
     pub min_criticality: Criticality,
+    pub require_any_tags: String,
+    pub exclude_tags: String,
+    pub require_cisa_kev: bool,
+    pub min_risk_score: String,
+    pub reputations: String,
+    pub match_mode: RoutingMatchMode,
+    pub base_routing: NotificationRouting,
+    pub raw_invalid_routing_json: Option<String>,
+    pub routing_touched: bool,
 }
 
 // ── App State Enums ─────────────────────────────────────────────────────────

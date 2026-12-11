@@ -376,10 +376,12 @@ mod tests {
         use super::super::NotificationIndicator;
         AlertNotificationContext {
             indicators: vec![NotificationIndicator {
-                indicator_type: "CVE".into(),
+                indicator_type: sentinel_ioc::IndicatorType::Cve,
                 value: "CVE-2025-0001".into(),
                 reputation: "Known Exploited".into(),
                 risk_score: Some(95),
+                stored_risk_score: Some(95),
+                enrichments: vec![],
             }],
             tags: vec!["beta".into(), "zeta".into()],
         }
@@ -407,6 +409,7 @@ mod tests {
             config_json: serde_json::to_string(cfg).expect("serialize email config"),
             enabled: true,
             min_criticality: Criticality::Low,
+            routing_json: None,
             created_at: Utc::now(),
         }
     }

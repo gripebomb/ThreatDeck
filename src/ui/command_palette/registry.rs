@@ -11,6 +11,10 @@ pub struct CommandContext {
     pub discord_configured: bool,
     pub webhook_configured: bool,
     pub email_configured: bool,
+    pub slack_configured: bool,
+    pub teams_configured: bool,
+    pub ntfy_configured: bool,
+    pub matrix_configured: bool,
 }
 
 impl Default for CommandContext {
@@ -24,6 +28,10 @@ impl Default for CommandContext {
             discord_configured: false,
             webhook_configured: false,
             email_configured: false,
+            slack_configured: false,
+            teams_configured: false,
+            ntfy_configured: false,
+            matrix_configured: false,
         }
     }
 }
@@ -572,6 +580,58 @@ pub static ALL_COMMANDS: &[Command] = &[
         action: CommandAction::Dispatch(AppAction::NotifyTestEmail),
     },
     Command {
+        id: CommandId::NotifyTestSlack,
+        canonical: "notify test slack",
+        title: "Test Slack",
+        description: "Send a test notification to the configured Slack webhook.",
+        group: CommandGroup::Notification,
+        aliases: &["test slack", "slack test"],
+        keywords: &["notify", "slack", "test", "webhook"],
+        availability: CommandAvailability::WhenNotificationRouteConfigured(
+            NotificationRouteKind::Slack,
+        ),
+        action: CommandAction::Dispatch(AppAction::NotifyTestSlack),
+    },
+    Command {
+        id: CommandId::NotifyTestTeams,
+        canonical: "notify test teams",
+        title: "Test Microsoft Teams",
+        description: "Send a test notification to the configured Microsoft Teams webhook.",
+        group: CommandGroup::Notification,
+        aliases: &["test teams", "teams test", "test microsoft teams"],
+        keywords: &["notify", "teams", "test", "microsoft", "webhook"],
+        availability: CommandAvailability::WhenNotificationRouteConfigured(
+            NotificationRouteKind::Teams,
+        ),
+        action: CommandAction::Dispatch(AppAction::NotifyTestTeams),
+    },
+    Command {
+        id: CommandId::NotifyTestNtfy,
+        canonical: "notify test ntfy",
+        title: "Test ntfy",
+        description: "Send a test notification to the configured ntfy topic.",
+        group: CommandGroup::Notification,
+        aliases: &["test ntfy", "ntfy test"],
+        keywords: &["notify", "ntfy", "test", "topic", "push"],
+        availability: CommandAvailability::WhenNotificationRouteConfigured(
+            NotificationRouteKind::Ntfy,
+        ),
+        action: CommandAction::Dispatch(AppAction::NotifyTestNtfy),
+    },
+    Command {
+        id: CommandId::NotifyTestMatrix,
+        canonical: "notify test matrix",
+        title: "Test Matrix",
+        description: "Send a test notification to the configured Matrix room.",
+        group: CommandGroup::Notification,
+        aliases: &["test matrix", "matrix test"],
+        keywords: &["notify", "matrix", "test", "room"],
+        availability: CommandAvailability::WhenNotificationRouteConfigured(
+            NotificationRouteKind::Matrix,
+        ),
+        action: CommandAction::Dispatch(AppAction::NotifyTestMatrix),
+    },
+    Command {
         id: CommandId::NotifyOpenSettings,
         canonical: "notify open settings",
         title: "Open Notification Settings",
@@ -632,10 +692,63 @@ pub(crate) fn is_available(cmd: &Command, ctx: &CommandContext) -> bool {
             NotificationRouteKind::Discord => ctx.discord_configured,
             NotificationRouteKind::Webhook => ctx.webhook_configured,
             NotificationRouteKind::Email => ctx.email_configured,
+            NotificationRouteKind::Slack => ctx.slack_configured,
+            NotificationRouteKind::Teams => ctx.teams_configured,
+            NotificationRouteKind::Ntfy => ctx.ntfy_configured,
+            NotificationRouteKind::Matrix => ctx.matrix_configured,
         },
         CommandAvailability::WhenScreen(screen) => ctx.current_screen == screen,
         CommandAvailability::WhenScreenAlertSelected(screen) => {
             ctx.current_screen == screen && ctx.has_selected_alert
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::command_palette::matcher::match_commands;
+
+    #[test]
+    fn notification_tests_require_the_matching_configured_channel() {
+        let cases = [
+            (
+                "slack",
+                CommandId::NotifyTestSlack,
+                AppAction::NotifyTestSlack,
+            ),
+            (
+                "teams",
+                CommandId::NotifyTestTeams,
+                AppAction::NotifyTestTeams,
+            ),
+            ("ntfy", CommandId::NotifyTestNtfy, AppAction::NotifyTestNtfy),
+            (
+                "matrix",
+                CommandId::NotifyTestMatrix,
+                AppAction::NotifyTestMatrix,
+            ),
+        ];
+        for (channel, id, action) in cases {
+            let context = CommandContext {
+                slack_configured: channel == "slack",
+                teams_configured: channel == "teams",
+                ntfy_configured: channel == "ntfy",
+                matrix_configured: channel == "matrix",
+                ..CommandContext::default()
+            };
+            let available = available_commands(&context);
+            for (_, other_id, _) in cases {
+                assert_eq!(
+                    available.iter().any(|cmd| cmd.id == other_id),
+                    other_id == id
+                );
+            }
+            for query in [format!("notify test {channel}"), format!("{channel} test")] {
+                let results = match_commands(&query, &context);
+                assert_eq!(results[0].command.id, id);
+                assert_eq!(results[0].command.action, CommandAction::Dispatch(action));
+            }
         }
     }
 }

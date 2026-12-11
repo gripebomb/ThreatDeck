@@ -194,10 +194,9 @@ fn is_sensitive_query_key(name: &str) -> bool {
 /// Replaces credentials embedded in a URL with `REDACTED`.
 ///
 /// Userinfo is removed entirely, sensitive query parameter values are
-/// replaced, and Discord webhook path tokens (`/api/webhooks/<id>/<token>`)
-/// are masked while the webhook id stays visible. Non-sensitive query
-/// parameters and the rest of the URL are preserved. Input that is not a
-/// parseable URL is returned unchanged.
+/// replaced, and Discord, Slack and Teams webhook secrets are masked.
+/// Non-sensitive query parameters and the rest of the URL are preserved.
+/// Input that is not a parseable URL is returned unchanged.
 pub fn redact_url_credentials(raw: &str) -> String {
     let Ok(mut parsed) = url::Url::parse(raw) else {
         return raw.to_string();
@@ -230,16 +229,9 @@ pub fn redact_url_credentials(raw: &str) -> String {
         changed = true;
     }
 
-    if let Some(token_index) = discord_webhook_token_segment(&parsed) {
-        let mut segments = parsed
-            .path_segments()
-            .map(|segments| segments.map(str::to_string).collect::<Vec<_>>())
-            .unwrap_or_default();
-        if segments.get(token_index).map(String::as_str) != Some("REDACTED") {
-            segments[token_index] = "REDACTED".to_string();
-            parsed.set_path(&format!("/{}", segments.join("/")));
-            changed = true;
-        }
+    if let Some(path) = redacted_webhook_path(&parsed) {
+        parsed.set_path(&path);
+        changed = true;
     }
 
     if changed {
@@ -249,32 +241,42 @@ pub fn redact_url_credentials(raw: &str) -> String {
     }
 }
 
-/// Returns the index of the secret token segment when `parsed` looks like a
-/// Discord webhook endpoint (`/api/webhooks/<id>/<token>`, or
-/// `/webhooks/<id>/<token>` on a Discord host).
-///
-/// The webhook id stays visible so operators can identify the destination;
-/// only the token is masked.
-fn discord_webhook_token_segment(parsed: &url::Url) -> Option<usize> {
-    let segments = parsed.path_segments()?;
-    let segments = segments.collect::<Vec<_>>();
-    let webhooks_at = segments
-        .iter()
-        .position(|segment| segment.eq_ignore_ascii_case("webhooks"))?;
-    let api_prefixed = webhooks_at > 0
-        && segments
-            .get(webhooks_at - 1)
-            .is_some_and(|segment| segment.eq_ignore_ascii_case("api"));
-    let host_is_discord = parsed.host_str().is_some_and(|host| {
-        let host = host.to_ascii_lowercase();
-        host.ends_with("discord.com") || host.ends_with("discordapp.com")
-    });
-    if !api_prefixed && !host_is_discord {
-        return None;
+fn redacted_webhook_path(parsed: &url::Url) -> Option<String> {
+    let mut segments = parsed.path_segments()?.collect::<Vec<_>>();
+    let mut changed = false;
+    for index in 0..segments.len() {
+        let segment = segments[index];
+        let token = if segment.eq_ignore_ascii_case("services") {
+            // Slack keeps the team and integration IDs before the credential.
+            index + 3
+        } else if segment.eq_ignore_ascii_case("webhooks")
+            && ((index > 0 && segments[index - 1].eq_ignore_ascii_case("api"))
+                || parsed.host_str().is_some_and(|host| {
+                    host.ends_with("discord.com") || host.ends_with("discordapp.com")
+                }))
+        {
+            index + 2
+        } else if segments
+            .get(index + 1)
+            .is_some_and(|value| !value.is_empty())
+            && ["webhook", "webhookb2", "IncomingWebhook"]
+                .iter()
+                .any(|marker| segment.eq_ignore_ascii_case(marker))
+        {
+            // Teams URLs contain multiple credentials, including after IncomingWebhook.
+            segments.truncate(index + 1);
+            segments.push("REDACTED");
+            changed = true;
+            break;
+        } else {
+            continue;
+        };
+        if let Some(value) = segments.get_mut(token) {
+            *value = "REDACTED";
+            changed = true;
+        }
     }
-    // `/api/webhooks/<id>/<token>` -> token lives two segments after "webhooks".
-    let token_at = webhooks_at + 2;
-    (token_at < segments.len()).then_some(token_at)
+    changed.then(|| format!("/{}", segments.join("/")))
 }
 
 /// Redacts credentials that appear anywhere in a free-form diagnostic string.
@@ -808,6 +810,24 @@ mod tests {
     fn redact_url_credentials_leaves_clean_urls_untouched() {
         let clean = "https://example.invalid/feed.xml?format=json";
         assert_eq!(redact_url_credentials(clean), clean);
+    }
+
+    #[test]
+    fn redact_url_credentials_masks_slack_and_teams_paths() {
+        assert_eq!(
+            redact_url_credentials("https://hooks.slack.com/services/T1/B1/SECRET?format=json"),
+            "https://hooks.slack.com/services/T1/B1/REDACTED?format=json"
+        );
+        for path in [
+            "webhook/SECRET",
+            "webhookb2/SECRET/IncomingWebhook/SECRET/OTHER",
+        ] {
+            let url = format!("https://outlook.office.com/{path}?sig=SIGNATURE&format=json");
+            let redacted = redact_url_credentials(&url);
+            assert!(!redacted.contains("SECRET"));
+            assert!(!redacted.contains("OTHER"));
+            assert!(redacted.contains("sig=REDACTED&format=json"));
+        }
     }
 
     #[test]

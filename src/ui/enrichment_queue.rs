@@ -164,22 +164,30 @@ fn process_enrichment_queue(app: &mut App) {
         }
     };
 
-    match runtime.block_on(crate::enrichment::run_enrichment_once(
+    let result = runtime.block_on(crate::enrichment::run_enrichment_once(
         &app.db,
         &app.paths.data_dir,
         10,
         app.config.network.tls_trust_store,
-    )) {
-        Ok(processed) => {
-            app.refresh_enrichment_queue();
+    ));
+    app.refresh_enrichment_queue();
+    match result.and_then(|processed| {
+        // A retry can enqueue a delivery without completing a new provider job.
+        let dispatch = processed > 0 || app.db.has_pending_notification_deliveries()?;
+        Ok((processed, dispatch))
+    }) {
+        Ok((processed, dispatch)) => {
             app.refresh_indicators();
+            if dispatch {
+                app.refresh_notification_deliveries();
+                app.spawn_process_pending_notifications(50);
+            }
             app.set_notification(
                 format!("Processed {} enrichment job(s)", processed),
                 crate::types::NotificationType::Success,
             );
         }
         Err(e) => {
-            app.refresh_enrichment_queue();
             app.set_notification(
                 format!("Unable to process enrichment queue: {}", e),
                 crate::types::NotificationType::Error,
@@ -219,5 +227,93 @@ fn indicator_type_label(indicator_type: sentinel_ioc::IndicatorType) -> &'static
         sentinel_ioc::IndicatorType::CryptoWallet => "Wallet",
         sentinel_ioc::IndicatorType::CloudAccessKey => "Cloud Key",
         sentinel_ioc::IndicatorType::Unknown => "Unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::NotifyWorkerMessage;
+    use crate::config::{AppConfig, Paths};
+    use crate::db::{Db, NotificationCreate};
+    use crate::enrichment::tests::{cve_indicator, linked_alert};
+    use crate::http::test_support::{response, spawn_one_shot_server};
+    use crate::types::{DeliveryStatus, DeliveryTriggerKind, NotificationChannel};
+    use std::time::Duration;
+
+    #[test]
+    fn retry_only_enrichment_refreshes_and_dispatches_recovered_delivery() {
+        let dir = std::env::temp_dir().join(format!(
+            "threatdeck-retry-dispatch-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        let paths = Paths {
+            config_dir: dir.clone(),
+            data_dir: dir.clone(),
+            config_file: dir.join("config.toml"),
+            db_file: dir.join("test.db"),
+        };
+        let db = Db::open(&paths.db_file).unwrap();
+        db.init_schema().unwrap();
+        let indicator = db.upsert_indicator(&cve_indicator()).unwrap();
+        let alert = linked_alert(&db, indicator, false);
+        db.execute_batch_for_tests(
+            "INSERT INTO enrichment_results (indicator_id, provider_id, status, verdict)
+             SELECT i.id, p.id, 'succeeded', 'Known Exploited'
+             FROM indicators i, enrichment_providers p WHERE p.name = 'cisa-kev'",
+        );
+        let (addr, server) = spawn_one_shot_server(response("200 OK", &[], "ok"));
+        let channel = db
+            .create_notification(&NotificationCreate {
+                name: "KEV".into(),
+                channel: NotificationChannel::Webhook,
+                config_json: serde_json::json!({"url":format!("http://{addr}/hook")}).to_string(),
+                enabled: true,
+                routing_json: Some(r#"{"require_cisa_kev":true}"#.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        db.mark_indicator_notification_pending(indicator).unwrap();
+        assert!(db.list_enrichment_jobs(1).unwrap().is_empty());
+        assert!(!db.has_pending_notification_deliveries().unwrap());
+        let mut app = App::new(db, AppConfig::default(), paths);
+        app.config.enrichment.enabled = true;
+        process_enrichment_queue(&mut app);
+
+        assert!(app
+            .db
+            .list_pending_notification_indicators()
+            .unwrap()
+            .is_empty());
+        let refreshed = &app.settings_notif_latest_deliveries[&channel];
+        assert_eq!(refreshed.alert_id, Some(alert.id));
+        assert_eq!(refreshed.trigger_kind, DeliveryTriggerKind::Enrichment);
+        assert_eq!(refreshed.status, DeliveryStatus::Pending);
+        let message = app
+            .notify_worker_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            matches!(
+                message,
+                NotifyWorkerMessage::DeliveriesProcessed {
+                    sent: 1,
+                    retrying: 0,
+                    failed: 0,
+                    error: None
+                }
+            ),
+            "{message:?}"
+        );
+        server.join().unwrap();
+        let rows = app
+            .db
+            .list_notification_deliveries(Some(channel), 2)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, DeliveryStatus::Sent);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

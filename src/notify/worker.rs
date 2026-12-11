@@ -1,12 +1,13 @@
 //! Delivery outbox worker: enqueue matching alerts, process claimed
 //! deliveries, and dispatch explicit test notifications.
 
-use super::{channels, smtp, AlertNotificationContext, NotificationIndicator};
+use super::{channels, routing, smtp, AlertNotificationContext, NotificationIndicator};
 use crate::config::TlsTrustStore;
 use crate::db::Db;
 use crate::types::{
     Alert, AlertDisposition, AlertStatus, Criticality, DeliveryStatus, DeliveryTriggerKind, Feed,
     FeedType, Keyword, NotificationChannel, NotificationConfig, NotificationDeliveryRecord,
+    NotificationRouting,
 };
 use anyhow::Result;
 use chrono::Utc;
@@ -28,30 +29,107 @@ pub struct TestDeliveryOutcome {
     pub message: String,
 }
 
-/// Enqueues an alert-triggered delivery for every enabled notification whose
-/// `min_criticality` is met by the alert's effective severity.
+pub const DEFAULT_ENRICHMENT_ALERT_LOOKBACK_HOURS: i64 = 168;
+
+/// Enqueue initial matches, including any enrichment already available.
 pub fn enqueue_for_alerts(db: &Db, alerts: &[Alert]) -> Result<usize> {
     if alerts.is_empty() {
         return Ok(0);
     }
+    let routes = enabled_routes(db, DeliveryTriggerKind::Alert)?;
+    enqueue_matches(db, alerts, &routes, DeliveryTriggerKind::Alert)
+}
 
-    let configs = db
+/// Reconsider recent open alerts only for channels that depend on enrichment.
+pub fn enqueue_for_enriched_indicator(db: &Db, indicator_id: i64) -> Result<usize> {
+    // Serialize evaluation and acknowledgement so a concurrent provider's
+    // completion cannot be lost between reading results and clearing the marker.
+    db.with_immediate_transaction(|| {
+        let routes = enabled_routes(db, DeliveryTriggerKind::Enrichment)?;
+        let count = if routes.is_empty() {
+            0
+        } else {
+            let alerts = db.list_recent_open_alerts_for_indicator(
+                indicator_id,
+                DEFAULT_ENRICHMENT_ALERT_LOOKBACK_HOURS,
+            )?;
+            enqueue_matches(db, &alerts, &routes, DeliveryTriggerKind::Enrichment)?
+        };
+        db.clear_indicator_notification_pending(indicator_id)?;
+        Ok(count)
+    })
+}
+
+pub fn retry_pending_enrichment_notifications(db: &Db) -> Result<usize> {
+    let mut enqueued = 0;
+    let mut first_error = None;
+    for id in db.list_pending_notification_indicators()? {
+        match enqueue_for_enriched_indicator(db, id) {
+            Ok(count) => enqueued += count,
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    first_error.map_or(Ok(enqueued), Err)
+}
+
+fn enabled_routes(
+    db: &Db,
+    trigger: DeliveryTriggerKind,
+) -> Result<Vec<(NotificationConfig, NotificationRouting)>> {
+    Ok(db
         .list_notifications()?
         .into_iter()
         .filter(|cfg| cfg.enabled)
-        .collect::<Vec<_>>();
-    if configs.is_empty() {
+        .filter_map(|cfg| {
+            // A malformed route must not broaden delivery or block other channels.
+            let routing = cfg.parsed_routing().ok()?;
+            (trigger != DeliveryTriggerKind::Enrichment || routing.has_enrichment_predicates())
+                .then_some((cfg, routing))
+        })
+        .collect())
+}
+
+fn enqueue_matches(
+    db: &Db,
+    alerts: &[Alert],
+    routes: &[(NotificationConfig, NotificationRouting)],
+    trigger: DeliveryTriggerKind,
+) -> Result<usize> {
+    if routes.is_empty() {
         return Ok(0);
     }
 
     let mut enqueued = 0;
     for alert in alerts {
-        for cfg in &configs {
-            if alert.effective_severity() < cfg.min_criticality {
+        let severity = alert.effective_severity();
+        let mut loaded = None;
+        for (cfg, routing) in routes {
+            if severity < cfg.min_criticality {
                 continue;
             }
+            if !routing.is_empty() {
+                let (feed, keyword, context) = match &loaded {
+                    Some(data) => data,
+                    None => {
+                        let Some(feed) = db.get_feed(alert.feed_id)? else {
+                            break;
+                        };
+                        let Some(keyword) = db.get_keyword(alert.keyword_id)? else {
+                            break;
+                        };
+                        let context =
+                            AlertNotificationContext::from_db(db, alert, &feed, &keyword)?;
+                        loaded.insert((feed, keyword, context))
+                    }
+                };
+                if !routing::matches_routing(cfg, alert, feed, keyword, context, routing) {
+                    continue;
+                }
+            }
             if db
-                .enqueue_notification_delivery(cfg.id, Some(alert.id), DeliveryTriggerKind::Alert)?
+                .enqueue_notification_delivery(cfg.id, Some(alert.id), trigger)?
                 .is_some()
             {
                 enqueued += 1;
@@ -73,6 +151,8 @@ pub fn process_pending_deliveries(
     limit: usize,
     tls_trust_store: TlsTrustStore,
 ) -> Result<DeliveryBatchSummary> {
+    // A failed Stage 2 retry must not starve already queued deliveries.
+    let retry = retry_pending_enrichment_notifications(db);
     let mut summary = DeliveryBatchSummary::default();
 
     for _ in 0..limit {
@@ -82,6 +162,7 @@ pub fn process_pending_deliveries(
         process_claimed_delivery(db, delivery, tls_trust_store, &mut summary)?;
     }
 
+    retry?;
     Ok(summary)
 }
 
@@ -132,15 +213,14 @@ fn process_claimed_delivery(
     };
 
     let context = AlertNotificationContext::from_db(db, &alert, &feed, &keyword)?;
-    match dispatch(
-        &cfg,
-        &alert,
-        &feed,
-        &keyword,
-        &context,
-        delivery.trigger_kind,
-        tls_trust_store,
-    ) {
+    let message = channels::AlertMessage {
+        alert: &alert,
+        feed: &feed,
+        keyword: &keyword,
+        context: &context,
+        trigger_kind: delivery.trigger_kind,
+    };
+    match dispatch_notification(&cfg, &message, Some(delivery.id), tls_trust_store) {
         Ok(outcome) => {
             db.mark_notification_delivery_sent(delivery.id, outcome.response_code)?;
             summary.sent += 1;
@@ -174,16 +254,26 @@ fn record_permanent_failure(
     Ok(())
 }
 
-fn dispatch(
+pub(super) fn dispatch_notification(
     cfg: &NotificationConfig,
-    alert: &Alert,
-    feed: &Feed,
-    keyword: &Keyword,
-    context: &AlertNotificationContext,
-    trigger_kind: DeliveryTriggerKind,
+    message: &channels::AlertMessage<'_>,
+    delivery_id: Option<i64>,
     tls_trust_store: TlsTrustStore,
 ) -> std::result::Result<channels::DeliveryOutcome, channels::DeliveryError> {
+    let channels::AlertMessage {
+        alert,
+        feed,
+        keyword,
+        context,
+        trigger_kind,
+    } = *message;
     match cfg.channel {
+        NotificationChannel::Slack => channels::send_slack(cfg, message, tls_trust_store),
+        NotificationChannel::Teams => channels::send_teams(cfg, message, tls_trust_store),
+        NotificationChannel::Ntfy => channels::send_ntfy(cfg, message, tls_trust_store),
+        NotificationChannel::Matrix => {
+            channels::send_matrix(cfg, message, delivery_id, tls_trust_store)
+        }
         NotificationChannel::Email => smtp::send_email(
             cfg,
             alert,
@@ -226,15 +316,14 @@ pub fn send_test_notification(
     let keyword = test_keyword(cfg.min_criticality);
     let context = test_context();
 
-    let result = dispatch(
-        cfg,
-        &alert,
-        &feed,
-        &keyword,
-        &context,
-        DeliveryTriggerKind::Test,
-        tls_trust_store,
-    );
+    let message = channels::AlertMessage {
+        alert: &alert,
+        feed: &feed,
+        keyword: &keyword,
+        context: &context,
+        trigger_kind: DeliveryTriggerKind::Test,
+    };
+    let result = dispatch_notification(cfg, &message, None, tls_trust_store);
 
     let (response_code, error_message, sent, message) = match result {
         Ok(outcome) => {
@@ -270,7 +359,7 @@ pub fn send_test_notification(
     })
 }
 
-fn test_alert(min_criticality: Criticality) -> Alert {
+pub(super) fn test_alert(min_criticality: Criticality) -> Alert {
     Alert {
         id: 0,
         feed_id: 0,
@@ -297,7 +386,7 @@ fn test_alert(min_criticality: Criticality) -> Alert {
     }
 }
 
-fn test_feed() -> Feed {
+pub(super) fn test_feed() -> Feed {
     Feed {
         id: 0,
         name: "ThreatDeck Test Feed".to_string(),
@@ -322,7 +411,7 @@ fn test_feed() -> Feed {
     }
 }
 
-fn test_keyword(min_criticality: Criticality) -> Keyword {
+pub(super) fn test_keyword(min_criticality: Criticality) -> Keyword {
     Keyword {
         id: 0,
         pattern: "ThreatDeck test notification".to_string(),
@@ -337,10 +426,12 @@ fn test_keyword(min_criticality: Criticality) -> Keyword {
 fn test_context() -> AlertNotificationContext {
     AlertNotificationContext {
         indicators: vec![NotificationIndicator {
-            indicator_type: "CVE".to_string(),
+            indicator_type: sentinel_ioc::IndicatorType::Cve,
             value: "CVE-2025-0001".to_string(),
             reputation: "Test indicator".to_string(),
             risk_score: Some(0),
+            stored_risk_score: Some(0),
+            enrichments: vec![],
         }],
         tags: vec!["test".to_string()],
     }
@@ -351,10 +442,7 @@ mod tests {
     use super::*;
     use crate::db::{AlertCreate, FeedCreate, KeywordCreate, NotificationCreate};
     use crate::http::test_support::response;
-    use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpListener};
-    use std::thread;
-    use std::time::Duration;
+    use crate::notify::channels::tests::spawn_capturing_server;
 
     fn setup() -> (Db, i64) {
         let db = Db::new_in_memory_for_tests();
@@ -410,6 +498,7 @@ mod tests {
             config_json: serde_json::json!({"url": url, "headers": {}}).to_string(),
             enabled,
             min_criticality,
+            routing_json: None,
         })
         .expect("create notification")
     }
@@ -424,6 +513,41 @@ mod tests {
     ) -> Vec<crate::types::NotificationDeliveryRecord> {
         db.list_notification_deliveries(Some(notification_id), 10)
             .expect("list deliveries")
+    }
+
+    #[test]
+    fn enqueue_matches_inherited_feed_tag_and_skips_malformed_routes() {
+        let (db, alert_id) = setup();
+        let alert = alert(&db, alert_id);
+        let tag = db
+            .list_tags()
+            .unwrap()
+            .into_iter()
+            .find(|tag| tag.name == "Ransomware Gang")
+            .unwrap();
+        db.assign_tag_to_feed(alert.feed_id, tag.id).unwrap();
+
+        let add_route = |name: &str, json: &str| {
+            db.create_notification(&NotificationCreate {
+                name: name.into(),
+                channel: NotificationChannel::Webhook,
+                config_json: "{}".into(),
+                enabled: true,
+                routing_json: Some(json.into()),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let invalid = add_route("Broken", "{");
+        let matched = add_route("Match", r#"{"require_any_tags":[" ransomware GANG "]}"#);
+        let missed = add_route("Miss", r#"{"require_any_tags":["News"]}"#);
+
+        assert_eq!(enqueue_for_alerts(&db, &[alert]).unwrap(), 1);
+        assert!(delivery_rows(&db, invalid).is_empty());
+        assert!(delivery_rows(&db, missed).is_empty());
+        let rows = delivery_rows(&db, matched);
+        assert_eq!(rows[0].alert_id, Some(alert_id));
+        assert_eq!(rows[0].trigger_kind, DeliveryTriggerKind::Alert);
     }
 
     #[test]
@@ -612,7 +736,7 @@ mod tests {
         assert_eq!(outcome.notification_name, "Test target");
         assert_eq!(outcome.channel, NotificationChannel::Webhook);
 
-        let body = server.join().expect("capture server thread");
+        let (_, body) = server.join().expect("capture server thread");
         assert!(body.contains("\"is_test\":true"), "payload: {body}");
         assert!(body.contains("ThreatDeck Test Feed"), "payload: {body}");
         assert!(body.contains("CVE-2025-0001"), "payload: {body}");
@@ -624,47 +748,5 @@ mod tests {
         assert_eq!(rows[0].status, DeliveryStatus::Sent);
         assert_eq!(rows[0].alert_id, None);
         assert_eq!(rows[0].response_code, Some(200));
-    }
-
-    fn spawn_capturing_server(response: Vec<u8>) -> (SocketAddr, thread::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind capture server");
-        let addr = listener.local_addr().expect("capture server address");
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept capture client");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .expect("set capture read timeout");
-
-            let mut buffer = [0u8; 1024];
-            let mut request = Vec::new();
-            let header_end = loop {
-                let read = stream.read(&mut buffer).expect("read request");
-                assert!(read > 0, "client closed before sending headers");
-                request.extend_from_slice(&buffer[..read]);
-                if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
-                {
-                    break position + 4;
-                }
-            };
-
-            let header_text = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
-            let content_length = header_text
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            while request.len() < header_end + content_length {
-                let read = stream.read(&mut buffer).expect("read request body");
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-            }
-
-            stream.write_all(&response).expect("write response");
-            stream.flush().expect("flush response");
-            String::from_utf8_lossy(&request[header_end..]).into_owned()
-        });
-        (addr, handle)
     }
 }

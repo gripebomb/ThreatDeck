@@ -1936,6 +1936,7 @@ mod tests {
             config_json: serde_json::json!({"url": url, "headers": {}}).to_string(),
             enabled: true,
             min_criticality: crate::types::Criticality::Low,
+            routing_json: None,
         })
         .unwrap()
     }

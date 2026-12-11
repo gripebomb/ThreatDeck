@@ -245,11 +245,13 @@ CREATE TABLE IF NOT EXISTS alert_tags (
 CREATE TABLE IF NOT EXISTS notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
-    channel TEXT NOT NULL CHECK(channel IN ('Email','Webhook','Discord')),
+    channel TEXT NOT NULL CHECK(channel IN ('Email','Webhook','Discord','Slack','Teams','Ntfy','Matrix')),
     config_json TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1,
     min_criticality TEXT NOT NULL DEFAULT 'Low' CHECK(min_criticality IN ('Low','Medium','High','Critical')),
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    routing_json TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS notification_deliveries (

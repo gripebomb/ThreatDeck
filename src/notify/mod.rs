@@ -1,5 +1,4 @@
-//! Notification transports (SMTP, webhook, Discord) and the delivery outbox
-//! worker.
+//! Notification transports and the delivery outbox worker.
 //!
 //! Every transport returns a structured [`DeliveryError`] so the outbox can
 //! distinguish retryable network/transient failures from permanent client
@@ -7,6 +6,7 @@
 //! module.
 
 pub mod channels;
+pub mod routing;
 pub mod smtp;
 pub mod worker;
 
@@ -15,17 +15,35 @@ pub use channels::{
     DeliveryError, DeliveryOutcome,
 };
 pub use worker::{
-    enqueue_for_alerts, process_pending_deliveries, send_test_notification, DeliveryBatchSummary,
+    enqueue_for_alerts, enqueue_for_enriched_indicator, process_pending_deliveries,
+    retry_pending_enrichment_notifications, send_test_notification, DeliveryBatchSummary,
     TestDeliveryOutcome,
 };
 
-use crate::db::Db;
+use crate::db::{risk_score_from_enrichment_fields, Db};
 use crate::feed::diagnostics::redact_url_credentials;
 use crate::types::{Alert, Feed, Keyword};
 use anyhow::Result;
 use serde_json::Value;
-use std::collections::BTreeSet;
 use url::Host;
+
+pub fn diagnose_notification_routing(raw: Option<&str>) -> Result<(), String> {
+    if let Some(raw) = raw {
+        crate::types::NotificationRouting::from_json(raw).map_err(|error| {
+            // Serde's data errors may echo arbitrary values from stored JSON.
+            if error.line() == 0 {
+                "Invalid routing JSON: expected an object with valid routing fields".to_string()
+            } else {
+                format!(
+                    "Invalid routing JSON at line {}, column {}",
+                    error.line(),
+                    error.column()
+                )
+            }
+        })?;
+    }
+    Ok(())
+}
 
 /// Per-alert context shared by every transport: extracted indicators (with
 /// their current enrichment reputation) and the effective tag set.
@@ -39,35 +57,67 @@ impl AlertNotificationContext {
     /// Loads linked indicators plus the latest enrichment result for each, and
     /// the sorted, deduplicated union of alert, feed, and keyword tags.
     pub(crate) fn from_db(db: &Db, alert: &Alert, feed: &Feed, keyword: &Keyword) -> Result<Self> {
-        let indicators = db
-            .list_indicators_for_alert(alert.id)?
+        debug_assert_eq!(alert.feed_id, feed.id);
+        debug_assert_eq!(alert.keyword_id, keyword.id);
+
+        let linked = db.list_indicators_for_alert(alert.id)?;
+        let ids = linked
+            .iter()
+            .map(|indicator| indicator.id)
+            .collect::<Vec<_>>();
+        let mut latest = db.get_latest_enrichment_results_for_indicators(&ids)?;
+        let providers = if latest.is_empty() {
+            Default::default()
+        } else {
+            db.get_enrichment_provider_map()?
+        };
+        let indicators = linked
             .into_iter()
             .map(|indicator| {
-                let enrichment_results = db
-                    .get_latest_enrichment_results(indicator.id)
-                    .unwrap_or_default();
+                let results = latest.remove(&indicator.id).unwrap_or_default();
+                let reputation = enrichment_reputation_label(&results);
+                // The persisted score is an all-time high, including expired results.
+                // Only the latest unexpired results may contribute to routing risk.
+                let risk_score = results
+                    .iter()
+                    .filter_map(|result| {
+                        risk_score_from_enrichment_fields(
+                            result.score,
+                            result.verdict.as_deref(),
+                            result.reputation.as_deref(),
+                        )
+                    })
+                    .max();
+                let enrichments = results
+                    .into_iter()
+                    .map(|result| {
+                        let (provider_name, provider_type) = providers
+                            .get(&result.provider_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        NotificationEnrichment {
+                            provider_name,
+                            provider_type,
+                            reputation: result.reputation,
+                            verdict: result.verdict,
+                            score: result.score,
+                        }
+                    })
+                    .collect();
                 NotificationIndicator {
-                    indicator_type: indicator_type_label(indicator.indicator_type).to_string(),
+                    indicator_type: indicator.indicator_type,
                     value: indicator.normalized_value,
-                    reputation: enrichment_reputation_label(&enrichment_results),
-                    risk_score: indicator.risk_score,
+                    reputation,
+                    risk_score,
+                    stored_risk_score: indicator.risk_score,
+                    enrichments,
                 }
             })
             .collect();
 
-        let mut tag_names = BTreeSet::new();
-        for tag in db
-            .get_alert_tags(alert.id)?
-            .into_iter()
-            .chain(db.get_feed_tags(feed.id)?)
-            .chain(db.get_keyword_tags(keyword.id)?)
-        {
-            tag_names.insert(tag.name);
-        }
-
         Ok(Self {
             indicators,
-            tags: tag_names.into_iter().collect(),
+            tags: db.get_alert_effective_tags(alert.id)?,
         })
     }
 
@@ -78,9 +128,7 @@ impl AlertNotificationContext {
 
         let mut counts = std::collections::BTreeMap::new();
         for indicator in &self.indicators {
-            *counts
-                .entry(indicator.indicator_type.as_str())
-                .or_insert(0usize) += 1;
+            *counts.entry(indicator.type_label()).or_insert(0usize) += 1;
         }
         counts
             .into_iter()
@@ -108,10 +156,10 @@ impl AlertNotificationContext {
             .iter()
             .map(|indicator| {
                 serde_json::json!({
-                    "type": indicator.indicator_type,
+                    "type": indicator.type_label(),
                     "value": indicator.value,
                     "reputation": indicator.reputation,
-                    "risk_score": indicator.risk_score,
+                    "risk_score": indicator.stored_risk_score,
                 })
             })
             .collect()
@@ -128,10 +176,27 @@ impl AlertNotificationContext {
 
 #[derive(Debug, Clone)]
 pub(crate) struct NotificationIndicator {
-    pub(crate) indicator_type: String,
+    pub(crate) indicator_type: sentinel_ioc::IndicatorType,
     pub(crate) value: String,
     pub(crate) reputation: String,
     pub(crate) risk_score: Option<i64>,
+    pub(crate) stored_risk_score: Option<i64>,
+    pub(crate) enrichments: Vec<NotificationEnrichment>,
+}
+
+impl NotificationIndicator {
+    fn type_label(&self) -> &'static str {
+        indicator_type_label(self.indicator_type)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct NotificationEnrichment {
+    pub(crate) provider_name: String,
+    pub(crate) provider_type: String,
+    pub(crate) reputation: Option<String>,
+    pub(crate) verdict: Option<String>,
+    pub(crate) score: Option<i64>,
 }
 
 /// Resolves a secret reference. The only supported indirection is a whole
@@ -379,7 +444,6 @@ mod tests {
         let alert = db.get_alert(alert_id).unwrap().expect("alert");
         let feed = db.get_feed(feed_id).unwrap().expect("feed");
         let keyword = db.get_keyword(keyword_id).unwrap().expect("keyword");
-
         let context = AlertNotificationContext::from_db(&db, &alert, &feed, &keyword)
             .expect("load notification context");
         assert_eq!(context.tags, vec!["alpha", "beta", "zeta"]);
