@@ -5,6 +5,8 @@ pub mod events;
 pub mod layout;
 pub mod render;
 pub mod state;
+mod views;
+pub use views::draw_help;
 
 use crate::app::App;
 use crate::ui::list::{criticality_label, motion_from_key, move_selection};
@@ -17,6 +19,31 @@ use ratatui::{
 };
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    app.workbench_state.compact = area.width < 104 || area.height < 30;
+    if app.workbench_state.focused_pane != state::AlertPane::List {
+        app.workbench_state.reveal_context();
+    }
+    if app.workbench_state.layout == crate::config::AlertLayout::Classic {
+        draw_classic(f, app);
+    } else {
+        views::draw(f, app);
+    }
+    if app.alerts_detail_view {
+        draw_detail(f, app);
+    }
+    if app.triage_enum_select_mode {
+        draw_enum_selector(f, app);
+    }
+    if app.triage_note_input_mode {
+        draw_note_input(f, app);
+    }
+    if app.triage_history_view {
+        draw_history(f, app);
+    }
+}
+
+fn draw_classic(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -43,7 +70,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             .map(|d| format!("{:?}", d))
             .unwrap_or_else(|| "all".into());
         format!(
-            "Alerts | Filter: {} | Crit: {} | Status: {} | Disp: {}{}{}",
+            "Classic | Filter: {} | Crit: {} | Status: {} | Disp: {}{}{}",
             if app.alerts_filter.is_empty() {
                 "none"
             } else {
@@ -71,7 +98,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 .borders(Borders::BOTTOM)
                 .border_style(Style::default().fg(app.theme.border)),
         );
-    f.render_widget(title, chunks[0]);
+    f.render_widget(
+        title,
+        ratatui::layout::Rect {
+            y: 1,
+            height: 2,
+            ..chunks[0]
+        },
+    );
 
     render::draw_workbench(f, app, chunks[1]);
 
@@ -91,26 +125,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
         }
     } else {
-        "-- NORMAL -- [r] Read  [A] Acknowledge  [I] Investigate  [E] Escalate  [C] Close  [O] Reopen  [N] Note  [M] Owner  [Enter] Detail  [d] Delete  [/] Filter  [?] Help  [q] Quit"
+        "[v] Workbench  [L] Table  [Tab] Focus  [r] Refresh  [/] Filter  [?] Help"
     };
     let status = Paragraph::new(status_text).style(Style::default().fg(app.theme.muted));
     f.render_widget(status, chunks[2]);
-
-    if app.alerts_detail_view {
-        draw_detail(f, app);
-    }
-
-    if app.triage_enum_select_mode {
-        draw_enum_selector(f, app);
-    }
-
-    if app.triage_note_input_mode {
-        draw_note_input(f, app);
-    }
-
-    if app.triage_history_view {
-        draw_history(f, app);
-    }
 }
 
 pub fn handle_key(app: &mut App, key: KeyEvent) {
@@ -137,7 +155,11 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
 
 fn handle_bulk_key(app: &mut App, key: KeyEvent) {
     if let Some(motion) = motion_from_key(key, &mut app.pending_g) {
-        app.alerts_selected = move_selection(app.alerts_selected, app.alerts_list.len(), motion);
+        app.workbench_state.selected_alert_index =
+            move_selection(app.alerts_selected, app.alerts_list.len(), motion);
+        app.workbench_state.reset_scroll();
+        app.workbench_state.reset_ioc_selection();
+        app.refresh_workbench_bundle();
         return;
     }
 
@@ -472,16 +494,7 @@ fn handle_enum_select_key(app: &mut App, key: KeyEvent) {
                             crate::types::AlertStatus::Closed,
                         ];
                         if let Some(&status) = statuses.get(idx) {
-                            let note = Some(&*format!("Set to {:?}", status));
-                            let result = app
-                                .db
-                                .update_alert_status(alert_id, status, note)
-                                .and_then(|()| app.db.mark_alert_read(alert_id, true));
-                            app.finish_triage_mutation(
-                                result,
-                                format!("Status: {:?}", status),
-                                crate::types::NotificationType::Success,
-                            );
+                            app.triage_set_status(status);
                         }
                     }
                     crate::types::TriageEnumTarget::Disposition => {
@@ -566,7 +579,7 @@ fn handle_note_input_key(app: &mut App, key: KeyEvent) {
                     let (result, success_message) = match app.triage_input_target {
                         crate::types::TriageInputTarget::Note => (
                             app.db.add_alert_note(a.alert.id, &app.triage_note_input),
-                            "Note saved — shown in Triage panel below".to_string(),
+                            "Note saved".to_string(),
                         ),
                         crate::types::TriageInputTarget::Owner => (
                             app.db.assign_alert_owner(
@@ -588,8 +601,6 @@ fn handle_note_input_key(app: &mut App, key: KeyEvent) {
             app.triage_note_input.clear();
             app.triage_input_target = crate::types::TriageInputTarget::default();
             app.input_mode = crate::app::InputMode::Normal;
-            app.refresh_alerts();
-            app.alerts_detail_view = true;
         }
         KeyCode::Backspace => {
             app.triage_note_input.pop();
@@ -743,6 +754,9 @@ mod tests {
     fn setup_app_with_alerts(count: usize, path: &Path) -> App {
         let db = Db::open(path).unwrap();
         db.init_schema().unwrap();
+        // First-run databases include example alerts, even for the empty-list test.
+        db.delete_old_alerts(chrono::Utc::now() + chrono::Duration::days(1))
+            .unwrap();
         let feed_id = db
             .create_feed(&FeedCreate {
                 name: "TestFeed".into(),
@@ -766,7 +780,7 @@ mod tests {
                 feed_id,
                 keyword_id,
                 title: Some(format!("Alert #{}", i)),
-                content_snippet: format!("Suspicious activity detected #{}", i),
+                content_snippet: format!("Résumé — BREACH detected #{}", i),
                 criticality: Criticality::High,
                 content_hash: format!("hash-{}", i),
                 metadata_json: Some(
@@ -781,9 +795,252 @@ mod tests {
             config_file: PathBuf::new(),
             db_file: path.to_path_buf(),
         };
-        let mut app = App::new(db, AppConfig::default(), paths);
+        let mut config = AppConfig::default();
+        config.auto_fetch.enabled = false;
+        let mut app = App::new(db, config, paths);
         app.screen = crate::types::Screen::Alerts;
         app
+    }
+
+    use crate::ui::test_support::{press, screen};
+
+    #[test]
+    fn layout_toggle_reader_and_refresh_keep_selection() {
+        use crate::config::AlertLayout;
+        use KeyCode::*;
+        let path = temp_db_path("layout_cycle");
+        let mut app = setup_app_with_alerts(32, &path);
+        assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);
+        press(&mut app, Char('G'));
+        let selected = app.workbench_state.selected_alert_id().unwrap();
+        let title = app.alerts_list[app.alerts_selected]
+            .alert
+            .title
+            .clone()
+            .unwrap();
+        let wide = screen(&mut app, 120, 34);
+        assert!(
+            wide.contains("Workbench") && wide.contains("Matched text") && wide.contains(&title)
+        );
+        let d = &app.workbench_bundle.as_ref().unwrap().detail;
+        assert_eq!(
+            &d.content_snippet[d.snippet_match.clone().unwrap()],
+            "BREACH"
+        );
+        let compact = screen(&mut app, 80, 24);
+        assert!(compact.contains(&title) && !compact.contains("Matched text"));
+        press(&mut app, Enter);
+        assert!(screen(&mut app, 80, 24).contains("BREACH"));
+        press(&mut app, Esc);
+        assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);
+        press(&mut app, Char('L'));
+        assert!(screen(&mut app, 120, 34).contains("Owner"));
+        let table = screen(&mut app, 80, 24);
+        assert!(table.contains("L Workbench") && table.contains("? Help"));
+        press(&mut app, Enter);
+        press(&mut app, Char('r'));
+        assert!(screen(&mut app, 120, 34).contains("Triage"));
+        press(&mut app, Esc);
+        assert_eq!(app.workbench_state.layout, AlertLayout::Table);
+        press(&mut app, Char('L'));
+        assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);
+        press(&mut app, Char('v'));
+        assert_eq!(app.workbench_state.layout, AlertLayout::Classic);
+        assert_eq!(app.workbench_state.selected_alert_id(), Some(selected));
+        assert_eq!(app.alerts_list[app.alerts_selected].alert.id, selected);
+        assert_eq!(app.workbench_bundle.as_ref().unwrap().detail.id, selected);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn classic_context_scroll_reverses_immediately_at_the_bottom() {
+        use KeyCode::{BackTab, Char};
+        let path = temp_db_path("classic_scroll");
+        let mut app = setup_app_with_alerts(1, &path);
+        let id = app.workbench_state.selected_alert_id().unwrap();
+        for n in 0..24 {
+            app.db.add_alert_note(id, &format!("Note {n}")).unwrap();
+        }
+        app.refresh_workbench_bundle();
+        let detail = &mut app.workbench_bundle.as_mut().unwrap().detail;
+        detail.metadata_json = Some(serde_json::to_string(&(0..24).collect::<Vec<_>>()).unwrap());
+        press(&mut app, Char('v'));
+        press(&mut app, BackTab);
+        for tab in [
+            state::AlertContextTab::Metadata,
+            state::AlertContextTab::TriageHistory,
+        ] {
+            press(&mut app, Char(']'));
+            assert_eq!(app.workbench_state.active_context_tab, tab);
+            for _ in 0..40 {
+                press(&mut app, Char('j'));
+            }
+            let bottom = screen(&mut app, 120, 34);
+            let offset = app.workbench_state.context_scroll;
+            assert!(offset > 0 && offset < 40, "{tab:?}: {offset}");
+            press(&mut app, Char('k'));
+            assert_ne!(screen(&mut app, 120, 34), bottom, "{tab:?}");
+            assert_eq!(app.workbench_state.context_scroll, offset - 1);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn status_picker_enforces_closure_and_records_reopening() {
+        use crate::types::{AlertDisposition, AlertStatus};
+        use KeyCode::Char;
+        let path = temp_db_path("picker_lifecycle");
+        let mut app = setup_app_with_alerts(1, &path);
+        let id = app.workbench_state.selected_alert_id().unwrap();
+        let before = app.db.get_alert(id).unwrap().unwrap();
+        let events = app.db.list_alert_triage_events(id).unwrap().len();
+        for key in ['s', '5'] {
+            press(&mut app, Char(key));
+        }
+        let unchanged = app.db.get_alert(id).unwrap().unwrap();
+        assert_eq!(unchanged.status, before.status);
+        assert_eq!(unchanged.read, before.read);
+        assert_eq!(app.db.list_alert_triage_events(id).unwrap().len(), events);
+        assert!(app.notification.as_ref().unwrap().0.contains("disposition"));
+        assert_eq!(app.workbench_state.selected_alert_id(), Some(id));
+
+        for key in ['T', '3', 's', '5'] {
+            press(&mut app, Char(key));
+        }
+        let closed = app.db.get_alert(id).unwrap().unwrap();
+        assert_eq!(closed.status, AlertStatus::Closed);
+        assert_eq!(closed.disposition, AlertDisposition::FalsePositive);
+        assert!(closed.acknowledged_at.is_none());
+        assert!(closed.closed_at.is_some() && closed.read);
+        assert!(app.alerts_list.is_empty());
+        assert!(app
+            .db
+            .list_alert_triage_events(id)
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "closed"));
+
+        for key in ['h', 's', '2'] {
+            press(&mut app, Char(key));
+        }
+        let reopened = app.db.get_alert(id).unwrap().unwrap();
+        assert_eq!(reopened.status, AlertStatus::Acknowledged);
+        assert!(reopened.acknowledged_at.is_some());
+        assert!(reopened.closed_at.is_none());
+        assert_eq!(
+            app.db
+                .list_alert_triage_events(id)
+                .unwrap()
+                .last()
+                .unwrap()
+                .event_type,
+            "reopened"
+        );
+
+        app.db
+            .close_alert(id, AlertDisposition::Benign, Some("reviewed"))
+            .unwrap();
+        app.refresh_alerts();
+        for key in ['s', '3'] {
+            press(&mut app, Char(key));
+        }
+        let investigating = app.db.get_alert(id).unwrap().unwrap();
+        assert_eq!(investigating.status, AlertStatus::Investigating);
+        assert!(investigating.closed_at.is_none() && investigating.closed_reason.is_none());
+        assert!(investigating.investigating_at.is_some());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn reader_triage_modals_and_filter_recovery() {
+        use KeyCode::*;
+        let path = temp_db_path("reader_triage");
+        let mut app = setup_app_with_alerts(3, &path);
+        for k in [
+            Enter,
+            Char('j'),
+            Char('I'),
+            Char('N'),
+            Char('v'),
+            Char('3'),
+            Enter,
+            Char('T'),
+            Char('3'),
+        ] {
+            press(&mut app, k);
+        }
+        let d = &app.workbench_bundle.as_ref().unwrap().detail;
+        assert_eq!(d.triage_notes.as_deref(), Some("v3"));
+        assert_eq!(d.status, crate::types::AlertStatus::Investigating);
+        assert_eq!(d.disposition, crate::types::AlertDisposition::FalsePositive);
+        assert_eq!(app.screen, crate::types::Screen::Alerts);
+        assert!(!app.alerts_detail_view);
+        press(&mut app, Char('N'));
+        press(&mut app, Esc);
+        assert!(!app.triage_note_input_mode);
+        press(&mut app, Char('['));
+        let reader = screen(&mut app, 80, 24);
+        assert!(
+            reader.contains("Reader") && reader.contains("v3") && reader.contains("note_added")
+        );
+        for k in [Esc, Char('/'), Char('z'), Char('v'), Enter] {
+            press(&mut app, k);
+        }
+        let empty = screen(&mut app, 80, 24);
+        assert!(empty.contains("No matches") && empty.contains("/ zv"));
+        press(&mut app, Esc);
+        assert_eq!(app.workbench_state.alerts.len(), 3);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn resize_keeps_context_visible_and_bulk_targets_the_visible_alert() {
+        use KeyCode::*;
+        let path = temp_db_path("resize_context");
+        let mut app = setup_app_with_alerts(4, &path);
+        screen(&mut app, 120, 34);
+        press(&mut app, BackTab);
+        press(&mut app, Char(']'));
+        for size in [(104, 30), (103, 30), (80, 24), (120, 34)] {
+            let text = screen(&mut app, size.0, size.1);
+            assert!(text.contains("priority"));
+        }
+        for k in [Esc, Esc, Char('b'), Char('j'), Char(' ')] {
+            press(&mut app, k);
+        }
+        let id = app.workbench_state.selected_alert_id().unwrap();
+        assert!(app.alerts_selected_bulk.contains(&id));
+        assert!(screen(&mut app, 80, 24).contains("▌[x]"));
+        press(&mut app, Esc);
+        assert!(!app.alerts_bulk_mode);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn layout_settings_are_visible_at_minimum_size_and_persist_separately() {
+        use crate::config::{load_app_config, AlertLayout};
+        use KeyCode::Char;
+        let path = temp_db_path("layout_settings");
+        let mut app = setup_app_with_alerts(1, &path);
+        let config_dir = path.with_extension("config");
+        let config_path = config_dir.join("config.toml");
+        app.paths.config_file = config_path.clone();
+        press(&mut app, Char('0'));
+        assert!(screen(&mut app, 80, 24).contains("Alert layout: Workbench"));
+        press(&mut app, Char('L'));
+        assert!(screen(&mut app, 80, 24).contains("Alert layout: Classic"));
+        press(&mut app, Char('s'));
+        press(&mut app, Char('3'));
+        press(&mut app, Char('v'));
+        assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);
+        assert_eq!(app.config.alert_layout, AlertLayout::Classic);
+        let config = load_app_config(&config_path).unwrap();
+        assert_eq!(config.alert_layout, AlertLayout::Classic);
+        let reopened = App::new(app.db, config, app.paths);
+        assert_eq!(reopened.workbench_state.layout, AlertLayout::Classic);
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(config_path);
+        let _ = std::fs::remove_dir(config_dir);
     }
 
     #[test]

@@ -53,11 +53,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_pie(f, app, mid_chunks[0]);
     draw_recent_alerts(f, app, mid_chunks[1]);
 
-    // Bottom: sparkline placeholder
+    // Bottom: alert trend
     draw_trend(f, app, main_chunks[2]);
 
     // Status bar
-    let status = Paragraph::new("[r] Refresh  [1-9,0] Navigate  [?] Help  [q] Quit")
+    let status = Paragraph::new("[v] Workbench  [r] Refresh  [1-9,0] Navigate  [?] Help  [q] Quit")
         .style(Style::default().fg(app.theme.muted));
     f.render_widget(status, chunks[2]);
 }
@@ -73,6 +73,25 @@ fn draw_stats(f: &mut Frame, app: &App, area: Rect) {
         ])
         .split(area);
 
+    for ((label, value, sub), &area) in summary_cards(app).into_iter().zip(chunks.iter()) {
+        let block = Block::default()
+            .title(label)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(app.theme.border));
+        let text = stat_text(value, &sub);
+        let para = Paragraph::new(text)
+            .style(
+                Style::default()
+                    .fg(app.theme.fg)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .block(block)
+            .alignment(ratatui::layout::Alignment::Center);
+        f.render_widget(para, area);
+    }
+}
+
+pub(super) fn summary_cards(app: &App) -> [(&'static str, i64, String); 4] {
     let new_count = app.dashboard_status_counts.get("New").copied().unwrap_or(0);
     let inv_count = app
         .dashboard_status_counts
@@ -89,7 +108,7 @@ fn draw_stats(f: &mut Frame, app: &App, area: Rect) {
         .get("Closed")
         .copied()
         .unwrap_or(0);
-    let stats = [
+    [
         (
             "Feeds",
             app.dashboard_stats.total_feeds,
@@ -110,27 +129,10 @@ fn draw_stats(f: &mut Frame, app: &App, area: Rect) {
         ),
         (
             "Health",
-            (app.db.get_feed_health_ratio().unwrap_or(1.0) * 100.0) as i64,
+            app.dashboard_health_percent,
             "% healthy".to_string(),
         ),
-    ];
-
-    for (i, (label, value, sub)) in stats.iter().enumerate() {
-        let block = Block::default()
-            .title(*label)
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(app.theme.border));
-        let text = stat_text(*value, sub);
-        let para = Paragraph::new(text)
-            .style(
-                Style::default()
-                    .fg(app.theme.fg)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .block(block)
-            .alignment(ratatui::layout::Alignment::Center);
-        f.render_widget(para, chunks[i]);
-    }
+    ]
 }
 
 fn stat_text(value: i64, sub: &str) -> String {
@@ -198,7 +200,7 @@ fn draw_recent_alerts(f: &mut Frame, app: &App, area: Rect) {
             ratatui::text::Line::from("No alerts yet.").style(Style::default().fg(app.theme.muted)),
         );
     } else {
-        for alert in &app.dashboard_recent_alerts {
+        for alert in app.dashboard_recent_alerts.iter().take(5) {
             let color = crate::theme::criticality_color(app.theme, alert.alert.criticality);
             let time_str = crate::ui::utils::time_ago(alert.alert.detected_at);
             lines.push(ratatui::text::Line::from(vec![
@@ -226,12 +228,12 @@ fn draw_trend(f: &mut Frame, app: &App, area: Rect) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(app.theme.border));
 
-    let text = match app.db.get_alert_trend(7) {
-        Ok(data) if !data.is_empty() => {
+    let text = match &app.dashboard_trend {
+        data if !data.is_empty() => {
             let max = data.iter().map(|(_, c)| *c).max().unwrap_or(1);
             let mut lines = vec![];
             for (day, count) in data {
-                let bar_len = ((count as f64 / max as f64) * 30.0) as usize;
+                let bar_len = ((*count as f64 / max as f64) * 30.0) as usize;
                 let bar = "█".repeat(bar_len);
                 lines.push(ratatui::text::Line::from(vec![
                     ratatui::text::Span::styled(

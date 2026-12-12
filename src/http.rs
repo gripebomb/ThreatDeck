@@ -70,8 +70,8 @@ pub(crate) fn read_body_limited(response: ureq::Response, max_bytes: usize) -> R
 #[cfg(test)]
 pub(crate) mod test_support {
     use crate::types::{Feed, FeedType};
-    use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{SocketAddr, TcpListener};
     use std::thread;
     use std::time::Duration;
 
@@ -114,7 +114,10 @@ pub(crate) mod test_support {
         let addr = listener.local_addr().expect("read server address");
         let handle = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                if read_request(&mut stream).is_ok() {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                if read_request(BufReader::new(&mut stream)).is_ok() {
                     let _ = stream.write_all(&response);
                     let _ = stream.flush();
                 }
@@ -123,21 +126,42 @@ pub(crate) mod test_support {
         (addr, handle)
     }
 
-    fn read_request(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let mut buffer = [0u8; 1024];
-        let mut request = Vec::new();
+    // Dropping a socket with unread POST data can reset the connection on macOS,
+    // making the client lose the mock response even after a successful write.
+    fn read_request(mut reader: impl BufRead) -> std::io::Result<()> {
+        let mut length = 0;
+        let mut line = String::new();
         loop {
-            let read = stream.read(&mut buffer)?;
-            if read == 0 {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            if line == "\r\n" {
                 break;
             }
-            request.extend_from_slice(&buffer[..read]);
-            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value
+                        .trim()
+                        .parse::<u64>()
+                        .expect("test request content length");
+                }
             }
         }
-        Ok(request)
+        let bytes = std::io::copy(&mut reader.take(length), &mut std::io::sink())?;
+        if bytes != length {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mock_server_drains_a_request_body_split_across_reads() {
+        let request = b"POST / HTTP/1.1\r\ncontent-length: 10\r\n\r\n0123456789";
+        let mut reader = BufReader::with_capacity(4, &request[..]);
+        read_request(&mut reader).unwrap();
+        assert!(reader.fill_buf().unwrap().is_empty());
+        assert!(read_request(&request[..request.len() - 1]).is_err());
     }
 
     /// Builds a raw HTTP/1.1 response with a fixed body and `Connection: close`.

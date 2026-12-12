@@ -18,7 +18,7 @@ name = "ThreatDeck"
 path = "src/main.rs"
 
 [dependencies]
-ratatui = { version = "0.30", features = ["crossterm"] }
+ratatui = { version = "0.30", features = ["crossterm", "unstable-rendered-line-info"] }
 crossterm = "0.29"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

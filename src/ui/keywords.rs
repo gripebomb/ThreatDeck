@@ -134,7 +134,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 
     // Draw test mode overlay if active
-    if app.keywords_test_mode {
+    if app.keyword_test.is_some() {
         draw_test_overlay(f, app);
     }
 }
@@ -326,26 +326,76 @@ fn draw_cycle_field(
     f.render_widget(para, area);
 }
 
-fn draw_test_overlay(f: &mut Frame, app: &App) {
-    let area = f.area();
-    let test_area = ratatui::layout::Rect {
-        x: area.width / 6,
-        y: area.height / 4,
-        width: area.width * 2 / 3,
-        height: area.height / 2,
+pub(super) fn draw_test_overlay(f: &mut Frame, app: &App) {
+    use ratatui::{style::Stylize, text::Line};
+    let Some(test) = &app.keyword_test else {
+        return;
     };
+    let keyword = &test.keyword;
+    let area = f.area();
+    let test_area = area.inner(ratatui::layout::Margin::new(
+        (area.width - 74) / 2,
+        (area.height - 11) / 2,
+    ));
     f.render_widget(Clear, test_area);
     let block = Block::default()
-        .title("Keyword Test — Esc to close")
+        .title(" Keyword Test — Esc to close ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(app.theme.primary));
+        .padding(ratatui::widgets::Padding::new(2, 2, 1, 1))
+        .bg(app.theme.surface)
+        .border_style(app.theme.success);
     f.render_widget(block.clone(), test_area);
 
     let inner = block.inner(test_area);
-    let content =
-        Paragraph::new("Keyword test mode placeholder. Type text to test against keywords.")
-            .style(Style::default().fg(app.theme.fg));
-    f.render_widget(content, inner);
+    if let Some(error) = test.error() {
+        let reason = error.lines().last().unwrap_or(error);
+        let lines = vec![
+            Line::raw("Invalid regex").fg(app.theme.error).bold(),
+            Line::raw(crate::sanitize_terminal_text(reason)),
+            Line::default(),
+            Line::raw("Press Esc, then e to edit this rule."),
+        ];
+        f.render_widget(
+            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
+    let [pattern, sample, result] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(2),
+        Constraint::Min(1),
+    ])
+    .areas(inner);
+    let title = format!(
+        "{:?}   /   {}",
+        keyword.match_type(),
+        crate::sanitize_terminal_text(&keyword.pattern)
+    );
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::raw(title).bold(),
+            Line::default(),
+            Line::raw("Type sample text to test this pattern").fg(app.theme.success),
+        ]),
+        pattern,
+    );
+    let text = Line::raw(format!("{}▏", crate::sanitize_terminal_text(&test.input)));
+    let offset = text.width().saturating_sub(sample.width as usize);
+    f.render_widget(Paragraph::new(text).scroll((0, offset as u16)), sample);
+    if !test.input.is_empty() {
+        let hits = &test.results;
+        let line = match hits.first() {
+            None => Line::raw("No match").fg(app.theme.warning),
+            Some(first) => Line::raw(format!(
+                "Matches   {}     First   {}",
+                hits.len(),
+                crate::sanitize_terminal_text(&first.matched_text)
+            ))
+            .fg(app.theme.success),
+        };
+        f.render_widget(line.bold(), result);
+    }
 }
 
 pub fn handle_key(app: &mut App, key: KeyEvent) {
@@ -353,7 +403,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         handle_form_key(app, key);
         return;
     }
-    if app.keywords_test_mode {
+    if app.keyword_test.is_some() {
         handle_test_key(app, key);
         return;
     }
@@ -395,11 +445,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
                 });
             }
         }
-        KeyCode::Char('t') => {
-            app.keywords_test_mode = true;
-            app.keywords_test_input.clear();
-            app.keywords_test_results.clear();
-        }
+        KeyCode::Char('t') => app.open_keyword_test(),
         KeyCode::Char(' ') | KeyCode::Enter => {
             if let Some(k) = app.keywords_list.get(app.keywords_selected) {
                 let _ = app.db.toggle_keyword_enabled(k.id);
@@ -422,6 +468,14 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
 }
 
 fn handle_form_key(app: &mut App, key: KeyEvent) {
+    if key.code == KeyCode::Char('s')
+        && key
+            .modifiers
+            .contains(crossterm::event::KeyModifiers::CONTROL)
+    {
+        submit_keyword_form(app);
+        return;
+    }
     match app.input_mode {
         InputMode::Normal => handle_form_normal_mode(app, key),
         InputMode::Typing => handle_form_typing_mode(app, key),
@@ -560,6 +614,21 @@ fn submit_keyword_form(app: &mut App) {
 
 fn handle_test_key(app: &mut App, key: KeyEvent) {
     if key.code == KeyCode::Esc {
-        app.keywords_test_mode = false;
+        app.keyword_test = None;
+        return;
     }
+    let Some(test) = &mut app.keyword_test else {
+        return;
+    };
+    if test.error().is_some() {
+        return;
+    }
+    match key.code {
+        KeyCode::Backspace => {
+            test.input.pop();
+        }
+        KeyCode::Char(ch) if test.input.len() < 4096 => test.input.push(ch),
+        _ => return,
+    }
+    test.evaluate();
 }

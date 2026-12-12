@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct AppConfig {
     pub theme: String,
+    pub alert_layout: AlertLayout,
     pub alert_retention_days: u32,
     pub dashboard_refresh_secs: u64,
     pub tick_rate_ms: u64,
@@ -24,6 +25,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: "dark".into(),
+            alert_layout: AlertLayout::default(),
             alert_retention_days: 30,
             dashboard_refresh_secs: 30,
             tick_rate_ms: 250,
@@ -34,6 +36,27 @@ impl Default for AppConfig {
             auto_fetch: AutoFetchConfig::default(),
             network: NetworkConfig::default(),
             reports: ReportConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertLayout {
+    #[default]
+    Workbench,
+    Classic,
+    Table,
+    Reader,
+}
+
+impl AlertLayout {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Workbench => Self::Classic,
+            Self::Classic => Self::Table,
+            Self::Table => Self::Reader,
+            Self::Reader => Self::Workbench,
         }
     }
 }
@@ -325,6 +348,22 @@ pub fn save_app_config(path: &Path, config: &AppConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alert_layout_defaults_to_workbench_and_round_trips_saved_choices() {
+        let mut config = toml::from_str::<AppConfig>("theme = 'dark'").unwrap();
+        assert_eq!(AppConfig::default().alert_layout, AlertLayout::Workbench);
+        assert_eq!(config.alert_layout, AlertLayout::Workbench);
+        for value in ["classic", "table", "reader", "workbench"] {
+            config.alert_layout = config.alert_layout.next();
+            let encoded = toml::to_string(&config).unwrap();
+            assert!(encoded.contains(&format!("alert_layout = \"{value}\"")));
+            assert_eq!(
+                toml::from_str::<AppConfig>(&encoded).unwrap().alert_layout,
+                config.alert_layout
+            );
+        }
+    }
 
     #[test]
     fn app_config_defaults_new_ioc_sections_when_missing() {

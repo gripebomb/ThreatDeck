@@ -1022,6 +1022,7 @@ pub struct AlertListItem {
 
 #[derive(Debug, Clone)]
 pub struct AlertDetailViewModel {
+    pub snippet_match: Option<std::ops::Range<usize>>,
     pub id: i64,
     pub title: String,
     pub content_snippet: String,
