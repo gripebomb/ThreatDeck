@@ -410,6 +410,37 @@ fn enrichment_masks_literal_keys_in_both_layouts() {
 }
 
 #[test]
+fn keyword_tester_distinguishes_invalid_regex_from_no_match() {
+    let mut app = app();
+    press(&mut app, Char('7'));
+    app.keywords_list[0].is_regex = true;
+    app.keywords_list[0].pattern = "[".into();
+    for layout in [AlertLayout::Workbench, AlertLayout::Classic] {
+        app.workbench_state.set_layout(layout);
+        if layout == AlertLayout::Workbench {
+            press(&mut app, Char('t'));
+        } else {
+            command(&mut app, "keyword test selected");
+        }
+        let view = screen(&mut app, 80, 24);
+        assert!(
+            view.contains("Invalid regex") && view.contains("unclosed character class"),
+            "{view}"
+        );
+        press(&mut app, Char('x'));
+        assert!(!screen(&mut app, 80, 24).contains("No match"));
+        press(&mut app, Esc);
+    }
+    app.keywords_list[0].pattern = "^ab$".into();
+    app.keywords_list[0].case_sensitive = false;
+    press(&mut app, Char('t'));
+    press(&mut app, Char('A'));
+    assert!(screen(&mut app, 80, 24).contains("No match"));
+    press(&mut app, Char('B'));
+    assert!(screen(&mut app, 80, 24).contains("Matches   1"));
+}
+
+#[test]
 fn keyword_test_uses_selected_rule_without_changing_it() {
     let mut app = app();
     press(&mut app, Char('7'));
@@ -424,7 +455,7 @@ fn keyword_test_uses_selected_rule_without_changing_it() {
     press(&mut app, Backspace);
     assert!(screen(&mut app, 80, 24).contains("No match"));
     press(&mut app, Esc);
-    assert!(!app.keywords_test_mode);
+    assert!(app.keyword_test.is_none());
     assert!(!app.keywords_list[0].enabled);
     assert_eq!(app.screen, Screen::Keywords);
     assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);

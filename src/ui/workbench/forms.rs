@@ -4,7 +4,7 @@ pub(super) fn draw(f: &mut Frame, app: &App) {
     match app.screen {
         Screen::Feeds if app.feeds_show_form => feed_form(f, app),
         Screen::Keywords if app.keywords_show_form => keyword_form(f, app),
-        Screen::Keywords if app.keywords_test_mode => {
+        Screen::Keywords if app.keyword_test.is_some() => {
             crate::ui::keywords::draw_test_overlay(f, app)
         }
         Screen::Tags if app.tags_show_form => tag_form(f, app),
@@ -19,7 +19,7 @@ pub(super) fn draw(f: &mut Frame, app: &App) {
             ("Ctrl+s", "Save"),
             ("Esc", "Cancel"),
         ]
-    } else if app.keywords_test_mode {
+    } else if app.keyword_test.is_some() {
         &[("Esc", "Back")]
     } else if app.input_mode == InputMode::Typing {
         &[

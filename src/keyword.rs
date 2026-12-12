@@ -2,6 +2,42 @@ use crate::types::{Keyword, MatchResult};
 use anyhow::Result;
 use regex::Regex;
 
+/// A snapshot of the selected rule. Disabled rules can be tested without enabling them.
+pub struct KeywordTest {
+    pub keyword: Keyword,
+    pub input: String,
+    pub results: Vec<MatchResult>,
+    compiled: Result<Option<Regex>, String>,
+}
+
+impl KeywordTest {
+    pub fn new(keyword: Keyword) -> Self {
+        let compiled = keyword
+            .is_regex
+            .then(|| KeywordEngine::compile_regex(&keyword.pattern, keyword.case_sensitive))
+            .transpose()
+            .map_err(|e| e.to_string());
+        Self {
+            keyword,
+            input: String::new(),
+            results: Vec::new(),
+            compiled,
+        }
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.compiled.as_ref().err().map(String::as_str)
+    }
+
+    pub fn evaluate(&mut self) {
+        self.results = match &self.compiled {
+            Ok(Some(re)) => KeywordEngine::match_regex(&self.input, &self.keyword, re),
+            Ok(None) => KeywordEngine::match_simple(&self.input, &self.keyword),
+            Err(_) => return,
+        };
+    }
+}
+
 pub struct KeywordEngine;
 
 impl KeywordEngine {
@@ -12,7 +48,10 @@ impl KeywordEngine {
                 continue;
             }
             let matches = if kw.is_regex {
-                Self::match_regex(content, kw)
+                let Ok(re) = Self::compile_regex(&kw.pattern, kw.case_sensitive) else {
+                    continue;
+                };
+                Self::match_regex(content, kw, &re)
             } else {
                 Self::match_simple(content, kw)
             };
@@ -109,20 +148,10 @@ impl KeywordEngine {
         }
     }
 
-    fn match_regex(content: &str, kw: &Keyword) -> Vec<MatchResult> {
-        let mut results = Vec::new();
-        if let Ok(re) = Self::compile_regex(&kw.pattern, kw.case_sensitive) {
-            for mat in re.find_iter(content) {
-                results.push(MatchResult {
-                    keyword_id: kw.id,
-                    pattern: kw.pattern.clone(),
-                    criticality: kw.criticality,
-                    matched_text: mat.as_str().to_string(),
-                    position: (mat.start(), mat.end()),
-                });
-            }
-        }
-        results
+    fn match_regex(content: &str, kw: &Keyword, re: &Regex) -> Vec<MatchResult> {
+        re.find_iter(content)
+            .map(|m| Self::match_result(kw, m.as_str(), (m.start(), m.end())))
+            .collect()
     }
 
     pub fn compile_regex(pattern: &str, case_sensitive: bool) -> Result<Regex> {

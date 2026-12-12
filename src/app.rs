@@ -133,9 +133,7 @@ pub struct App {
     pub keywords_show_form: bool,
     pub keywords_form: KeywordForm,
     pub keywords_form_edit_id: Option<i64>,
-    pub keywords_test_mode: bool,
-    pub keywords_test_input: String,
-    pub keywords_test_results: Vec<MatchResult>,
+    pub keyword_test: Option<crate::keyword::KeywordTest>,
 
     // Tags
     pub tags_list: Vec<Tag>,
@@ -263,9 +261,7 @@ impl App {
             keywords_show_form: false,
             keywords_form: KeywordForm::default(),
             keywords_form_edit_id: None,
-            keywords_test_mode: false,
-            keywords_test_input: String::new(),
-            keywords_test_results: Vec::new(),
+            keyword_test: None,
             tags_list: Vec::new(),
             tag_usage_counts: HashMap::new(),
             tags_selected: 0,
@@ -526,7 +522,7 @@ impl App {
             return;
         }
 
-        if self.screen == Screen::Keywords && self.keywords_test_mode {
+        if self.screen == Screen::Keywords && self.keyword_test.is_some() {
             ui::keywords::handle_key(self, key);
             return;
         }
@@ -967,22 +963,7 @@ impl App {
                     );
                 }
             }
-            AppAction::KeywordTestSelected => {
-                if let Some(k) = self.keywords_list.get(self.keywords_selected) {
-                    self.keywords_test_mode = true;
-                    self.keywords_test_input = String::new();
-                    self.keywords_test_results = Vec::new();
-                    self.set_notification(
-                        format!("Testing keyword: {}", k.pattern),
-                        crate::types::NotificationType::Info,
-                    );
-                } else {
-                    self.set_notification(
-                        "No keyword selected".to_string(),
-                        crate::types::NotificationType::Warning,
-                    );
-                }
-            }
+            AppAction::KeywordTestSelected => self.open_keyword_test(),
             AppAction::DoctorRun => {
                 self.set_notification(
                     "Doctor checks not yet implemented".to_string(),
@@ -1125,6 +1106,17 @@ impl App {
         );
     }
 
+    pub(crate) fn open_keyword_test(&mut self) {
+        let Some(keyword) = self.keywords_list.get(self.keywords_selected).cloned() else {
+            self.set_notification("No keyword selected".into(), NotificationType::Warning);
+            return;
+        };
+        if self.screen != Screen::Keywords {
+            self.switch_screen(Screen::Keywords);
+        }
+        self.keyword_test = Some(crate::keyword::KeywordTest::new(keyword));
+    }
+
     fn open_keyword_add_form(&mut self) {
         if self.screen != Screen::Keywords {
             self.switch_screen(Screen::Keywords);
@@ -1196,8 +1188,6 @@ impl App {
             self.keywords_form_edit_id = None;
             self.input_mode = InputMode::Normal;
             self.form_focus = 0;
-        } else if self.keywords_test_mode {
-            self.keywords_test_mode = false;
         } else if self.tags_show_form {
             self.tags_show_form = false;
             self.tags_form = TagForm::default();

@@ -134,7 +134,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 
     // Draw test mode overlay if active
-    if app.keywords_test_mode {
+    if app.keyword_test.is_some() {
         draw_test_overlay(f, app);
     }
 }
@@ -328,9 +328,10 @@ fn draw_cycle_field(
 
 pub(super) fn draw_test_overlay(f: &mut Frame, app: &App) {
     use ratatui::{style::Stylize, text::Line};
-    let Some(keyword) = app.keywords_list.get(app.keywords_selected) else {
+    let Some(test) = &app.keyword_test else {
         return;
     };
+    let keyword = &test.keyword;
     let area = f.area();
     let test_area = area.inner(ratatui::layout::Margin::new(
         (area.width - 74) / 2,
@@ -346,6 +347,20 @@ pub(super) fn draw_test_overlay(f: &mut Frame, app: &App) {
     f.render_widget(block.clone(), test_area);
 
     let inner = block.inner(test_area);
+    if let Some(error) = test.error() {
+        let reason = error.lines().last().unwrap_or(error);
+        let lines = vec![
+            Line::raw("Invalid regex").fg(app.theme.error).bold(),
+            Line::raw(crate::sanitize_terminal_text(reason)),
+            Line::default(),
+            Line::raw("Press Esc, then e to edit this rule."),
+        ];
+        f.render_widget(
+            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
     let [pattern, sample, result] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Length(2),
@@ -365,14 +380,11 @@ pub(super) fn draw_test_overlay(f: &mut Frame, app: &App) {
         ]),
         pattern,
     );
-    let text = Line::raw(format!(
-        "{}▏",
-        crate::sanitize_terminal_text(&app.keywords_test_input)
-    ));
+    let text = Line::raw(format!("{}▏", crate::sanitize_terminal_text(&test.input)));
     let offset = text.width().saturating_sub(sample.width as usize);
     f.render_widget(Paragraph::new(text).scroll((0, offset as u16)), sample);
-    if !app.keywords_test_input.is_empty() {
-        let hits = &app.keywords_test_results;
+    if !test.input.is_empty() {
+        let hits = &test.results;
         let line = match hits.first() {
             None => Line::raw("No match").fg(app.theme.warning),
             Some(first) => Line::raw(format!(
@@ -391,7 +403,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         handle_form_key(app, key);
         return;
     }
-    if app.keywords_test_mode {
+    if app.keyword_test.is_some() {
         handle_test_key(app, key);
         return;
     }
@@ -433,11 +445,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
                 });
             }
         }
-        KeyCode::Char('t') if app.keywords_selected < app.keywords_list.len() => {
-            app.keywords_test_mode = true;
-            app.keywords_test_input.clear();
-            app.keywords_test_results.clear();
-        }
+        KeyCode::Char('t') => app.open_keyword_test(),
         KeyCode::Char(' ') | KeyCode::Enter => {
             if let Some(k) = app.keywords_list.get(app.keywords_selected) {
                 let _ = app.db.toggle_keyword_enabled(k.id);
@@ -605,25 +613,22 @@ fn submit_keyword_form(app: &mut App) {
 }
 
 fn handle_test_key(app: &mut App, key: KeyEvent) {
+    if key.code == KeyCode::Esc {
+        app.keyword_test = None;
+        return;
+    }
+    let Some(test) = &mut app.keyword_test else {
+        return;
+    };
+    if test.error().is_some() {
+        return;
+    }
     match key.code {
-        KeyCode::Esc => {
-            app.keywords_test_mode = false;
-            app.keywords_test_input.clear();
-            app.keywords_test_results.clear();
-            return;
-        }
         KeyCode::Backspace => {
-            app.keywords_test_input.pop();
+            test.input.pop();
         }
-        KeyCode::Char(ch) if app.keywords_test_input.len() < 4096 => {
-            app.keywords_test_input.push(ch)
-        }
+        KeyCode::Char(ch) if test.input.len() < 4096 => test.input.push(ch),
         _ => return,
     }
-    if let Some(mut keyword) = app.keywords_list.get(app.keywords_selected).cloned() {
-        // Test disabled rules locally without changing their saved state.
-        keyword.enabled = true;
-        app.keywords_test_results =
-            crate::keyword::KeywordEngine::check_content(&app.keywords_test_input, &[keyword]);
-    }
+    test.evaluate();
 }
