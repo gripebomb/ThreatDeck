@@ -11,7 +11,7 @@ use ratatui::{layout::Rect, Frame};
 /// Wide terminals get a three-pane split (list left, details top-right,
 /// context bottom-right). Narrow terminals show the focused pane in full.
 /// Tiny/zero-size areas return safely without rendering.
-pub fn draw_workbench(f: &mut Frame, app: &App, area: Rect) {
+pub fn draw_workbench(f: &mut Frame, app: &mut App, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }

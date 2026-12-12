@@ -12,7 +12,7 @@ use ratatui::{
 /// Render the bottom-right context panel with three tabs: IOCs, Metadata,
 /// and Triage History. The active tab is selected from `workbench_state`.
 /// When `focused`, the panel border is drawn in the theme primary color.
-pub fn draw_context_panel(f: &mut Frame, app: &App, area: Rect, focused: bool) {
+pub fn draw_context_panel(f: &mut Frame, app: &mut App, area: Rect, focused: bool) {
     // Split: a fixed-height tab bar on top, content fills the remainder.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -68,7 +68,7 @@ pub fn draw_context_panel(f: &mut Frame, app: &App, area: Rect, focused: bool) {
     let content_inner = content_block.inner(content_area);
     f.render_widget(content_block, content_area);
 
-    draw_content(f, app, content_inner);
+    app.workbench_state.context_scroll = draw_content(f, app, content_inner);
 }
 
 /// Return the visible scroll offset so held navigation keys cannot scroll past the end.

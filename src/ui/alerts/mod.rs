@@ -43,7 +43,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-fn draw_classic(f: &mut Frame, app: &App) {
+fn draw_classic(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -849,6 +849,39 @@ mod tests {
         assert_eq!(app.workbench_state.selected_alert_id(), Some(selected));
         assert_eq!(app.alerts_list[app.alerts_selected].alert.id, selected);
         assert_eq!(app.workbench_bundle.as_ref().unwrap().detail.id, selected);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn classic_context_scroll_reverses_immediately_at_the_bottom() {
+        use KeyCode::{BackTab, Char};
+        let path = temp_db_path("classic_scroll");
+        let mut app = setup_app_with_alerts(1, &path);
+        let id = app.workbench_state.selected_alert_id().unwrap();
+        for n in 0..24 {
+            app.db.add_alert_note(id, &format!("Note {n}")).unwrap();
+        }
+        app.refresh_workbench_bundle();
+        let detail = &mut app.workbench_bundle.as_mut().unwrap().detail;
+        detail.metadata_json = Some(serde_json::to_string(&(0..24).collect::<Vec<_>>()).unwrap());
+        press(&mut app, Char('v'));
+        press(&mut app, BackTab);
+        for tab in [
+            state::AlertContextTab::Metadata,
+            state::AlertContextTab::TriageHistory,
+        ] {
+            press(&mut app, Char(']'));
+            assert_eq!(app.workbench_state.active_context_tab, tab);
+            for _ in 0..40 {
+                press(&mut app, Char('j'));
+            }
+            let bottom = screen(&mut app, 120, 34);
+            let offset = app.workbench_state.context_scroll;
+            assert!(offset > 0 && offset < 40, "{tab:?}: {offset}");
+            press(&mut app, Char('k'));
+            assert_ne!(screen(&mut app, 120, 34), bottom, "{tab:?}");
+            assert_eq!(app.workbench_state.context_scroll, offset - 1);
+        }
         let _ = std::fs::remove_file(path);
     }
 
