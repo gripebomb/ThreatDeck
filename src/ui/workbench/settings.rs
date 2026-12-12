@@ -227,12 +227,8 @@ fn notifications(f: &mut Frame, app: &mut App, area: Rect) {
     if let Some(n) = rows.get(idx) {
         queue(f, app, left, (idx, rows.len()), |i| {
             let n = &rows[i];
-            enabled(
-                app,
-                &n.name,
-                n.enabled,
-                format!("{:?}   {}+", n.channel, n.min_criticality),
-            )
+            enabled(app, &n.name, n.enabled, format!("{:?}", n.channel))
+                .with_extra(format!("{}+", n.min_criticality))
         });
         let routing = n
             .parsed_routing()

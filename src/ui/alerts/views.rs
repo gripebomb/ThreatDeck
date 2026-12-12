@@ -5,21 +5,21 @@ use crate::{
     config::AlertLayout,
     sanitize_terminal_text as clean,
     theme::criticality_color,
-    types::{AlertDetailViewModel, AlertStatus, AlertWithMeta},
-    ui::utils::{time_ago, truncate_for_display},
+    types::{AlertDetailViewModel, AlertStatus},
+    ui::utils::time_ago,
 };
 use ratatui::{
     layout::{
-        Constraint::{Length, Min, Percentage},
+        Constraint::{Length, Min},
         Layout, Rect,
     },
     style::{Color, Style, Stylize},
     text::Line,
-    widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap},
+    widgets::{Block, Borders, Paragraph, Wrap},
     Frame,
 };
 
-use crate::ui::workbench::{self, accent, key, selection};
+use crate::ui::workbench::{self, accent, alert_rows, alert_title, key};
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
@@ -106,15 +106,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     match layout {
         AlertLayout::Workbench if wide => {
-            let [list, preview] = Layout::horizontal([Percentage(43), Min(1)]).areas(body);
-            draw_list(f, app, list, false);
+            let [list, preview] = workbench::list_split(body);
+            alert_rows(f, app, list);
             draw_detail(f, app, preview, false);
         }
-        AlertLayout::Workbench => draw_list(f, app, body, false),
+        AlertLayout::Workbench => alert_rows(f, app, body),
         AlertLayout::Table => {
             let [table, preview] =
                 Layout::vertical([Min(1), Length(if wide { 8 } else { 6 })]).areas(body);
-            draw_list(f, app, table, true);
+            alert_rows(f, app, table);
             if let Some(b) = &app.workbench_bundle {
                 let d = &b.detail;
                 let mut lines = vec![title(d, color), snippet(app, d)];
@@ -221,118 +221,6 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     workbench::footer(f, app, area, &first, &second);
 }
 
-fn alert_title(item: &AlertWithMeta) -> String {
-    clean(
-        item.alert
-            .title
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&item.keyword_pattern),
-    )
-}
-
-fn draw_list(f: &mut Frame, app: &App, area: Rect, dense: bool) {
-    let area = area.inner(ratatui::layout::Margin::new(1, 0));
-    let top = area.y + 1;
-    let wide = area.width >= 102;
-    let color = accent(app);
-    let selected = app.workbench_state.selected_alert_index;
-    let capacity = if dense {
-        area.height - 2
-    } else {
-        area.height / 3
-    } as usize;
-    let start = selected
-        .saturating_sub(capacity / 2)
-        .min(app.alerts_list.len().saturating_sub(capacity));
-    let rows = app
-        .alerts_list
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(capacity)
-        .map(|(i, item)| {
-            let a = &item.alert;
-            let level = a.effective_severity();
-            let marker = if app.alerts_bulk_mode {
-                if app.alerts_selected_bulk.contains(&a.id) {
-                    "[x]"
-                } else {
-                    "[ ]"
-                }
-            } else if a.read {
-                "○"
-            } else {
-                "●"
-            };
-            let on = i == selected;
-            let cursor = if on { "▌" } else { " " };
-            let marker = Cell::from(format!("{cursor}{marker}")).fg(color);
-            let age = time_ago(a.detected_at);
-            let age = age.trim_end_matches(" ago");
-            let sev = format!("{:<10}", level.to_string())
-                .fg(criticality_color(app.theme, level))
-                .bold();
-            let status = format!("{:?}", a.status);
-            if dense {
-                let title = Cell::from(alert_title(item));
-                let title = if a.read && !on { title } else { title.bold() };
-                let mut cells = vec![marker, Cell::from(sev), title, Cell::from(status)];
-                if wide {
-                    cells.push(Cell::from(truncate_for_display(
-                        &clean(&item.feed_name),
-                        16,
-                    )));
-                    cells.push(Cell::from(truncate_for_display(
-                        &clean(a.owner.as_deref().unwrap_or("Unassigned")),
-                        14,
-                    )));
-                }
-                cells.push(Cell::from(age.to_string()));
-                Row::new(cells).style(selection(app, on))
-            } else {
-                let mut sub = vec![sev, format!("{status:<15}").into()];
-                if area.width >= 46 {
-                    let available =
-                        area.width
-                            .saturating_sub(if app.alerts_bulk_mode { 36 } else { 34 });
-                    sub.push(
-                        truncate_for_display(&clean(&item.feed_name), available as usize).into(),
-                    );
-                }
-                let title = Line::raw(alert_title(item));
-                Row::new(vec![
-                    marker,
-                    Cell::from(ratatui::text::Text::from(vec![
-                        if a.read { title } else { title.bold() },
-                        Line::from(sub),
-                    ])),
-                    Cell::from(format!("\n{age}")),
-                ])
-                .height(2)
-                .bottom_margin(1)
-                .style(selection(app, on))
-            }
-        });
-    let marker = Length(if app.alerts_bulk_mode { 4 } else { 2 });
-    let mut widths = vec![marker, Min(10), Length(5)];
-    let mut labels = vec!["", "Criticality", "Title", "Status"];
-    if dense {
-        widths = vec![marker, Length(11), Min(10), Length(14)];
-        if wide {
-            widths.extend([Length(16), Length(14)]);
-            labels.extend(["Feed", "Owner"]);
-        }
-        widths.push(Length(5));
-        labels.push("Age");
-    }
-    let mut table = Table::new(rows, widths);
-    if dense {
-        table = table.header(Row::new(labels).fg(color).bold());
-    }
-    f.render_widget(table, Rect::new(area.x, top, area.width, area.height - 1));
-}
-
 fn title(d: &AlertDetailViewModel, color: Color) -> Line<'static> {
     let text = if d.title.is_empty() {
         &d.keyword_pattern
@@ -412,26 +300,29 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect, reader: bool) {
     if !reader {
         f.render_widget(Block::new().bg(t.surface), main);
     }
-    let inner = main.inner(ratatui::layout::Margin::new(if rail { 4 } else { 2 }, 1));
+    let inner = main.inner(ratatui::layout::Margin::new(
+        if rail { 4 } else { 2 },
+        u16::from(reader),
+    ));
     let [details, context] =
         Layout::vertical([Min(1), Length(if compact { 6 } else { 8 })]).areas(inner);
     let level = d.effective_severity;
-    let mut lines = vec![
-        Line::from(vec![
-            format!(" {level} ")
-                .fg(criticality_color(t, level))
-                .reversed()
-                .bold(),
-            format!(
-                "   {}   ·   {}",
-                clean(&d.feed_name),
-                time_ago(d.detected_at)
-            )
-            .into(),
-        ]),
-        Line::default(),
-        title(d, color),
-    ];
+    let mut lines = vec![Line::from(vec![
+        format!(" {level} ")
+            .fg(criticality_color(t, level))
+            .reversed()
+            .bold(),
+        format!(
+            "   {}   ·   {}",
+            clean(&d.feed_name),
+            time_ago(d.detected_at)
+        )
+        .into(),
+    ])];
+    if reader {
+        lines.push(Line::default());
+    }
+    lines.push(title(d, color));
     if compact {
         lines.push(Line::raw(format!(
             "{:?}   /   {}   /   {:?}",

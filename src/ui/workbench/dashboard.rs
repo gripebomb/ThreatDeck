@@ -2,15 +2,9 @@ use super::*;
 use crate::{
     theme::criticality_color,
     types::{Criticality, NotificationType},
-    ui::{
-        list::{motion_from_key, move_selection},
-        utils::{time_ago, truncate_for_display},
-    },
+    ui::list::{motion_from_key, move_selection},
 };
-use ratatui::{
-    layout::Constraint::Fill,
-    widgets::{Cell, Row, Table},
-};
+use ratatui::layout::Constraint::Fill;
 
 pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     if let Some(motion) = motion_from_key(key, &mut app.pending_g) {
@@ -86,7 +80,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     let [recent, detail] =
         Layout::horizontal([Min(1), Length((area.width / 3).clamp(28, 60))]).areas(middle);
     draw_cards(f, app, cards);
-    draw_recent(f, app, recent);
+    alert_rows(f, app, recent);
     draw_detail(f, app, detail);
     draw_trend(f, app, trend);
 }
@@ -110,72 +104,6 @@ fn draw_cards(f: &mut Frame, app: &App, area: Rect) {
             .bg(app.theme.surface);
         let text = vec![Line::raw(value.to_string()).bold(), Line::raw(sub)];
         f.render_widget(Paragraph::new(text).centered().block(block), rect);
-    }
-}
-
-fn draw_recent(f: &mut Frame, app: &App, area: Rect) {
-    let area = area.inner(Margin::new(1, 0));
-    let alerts = &app.dashboard_recent_alerts;
-    let selected = app.dashboard_selected;
-    let capacity = usize::from(area.height - 1);
-    let start = selected
-        .saturating_sub(capacity / 2)
-        .min(alerts.len().saturating_sub(capacity));
-    let show_feed = area.width >= 74;
-    let mut widths = vec![Length(2), Length(8), Fill(1)];
-    let mut labels = vec!["", "Severity", "Recent alerts"];
-    if show_feed {
-        widths.push(Length(16));
-        labels.push("Feed");
-    }
-    widths.extend([Length(6), Length(5)]);
-    labels.extend(["Status", "Age"]);
-    let columns = Layout::horizontal(widths.clone()).spacing(1).split(area);
-    let title_width = usize::from(columns[2].width);
-    let rows = alerts
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(capacity)
-        .map(|(i, item)| {
-            let alert = &item.alert;
-            let level = alert.effective_severity();
-            let on = i == selected;
-            let cursor = if on { "▌" } else { " " };
-            let read = if alert.read { "○" } else { "●" };
-            let title = alert
-                .title
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&item.keyword_pattern);
-            let mut cells = vec![
-                Cell::from(format!("{cursor}{read}")).fg(accent(app)),
-                Cell::from(level.to_string()).fg(criticality_color(app.theme, level)),
-                Cell::from(truncate_for_display(&clean(title), title_width)),
-            ];
-            if show_feed {
-                cells.push(Cell::from(truncate_for_display(
-                    &clean(&item.feed_name),
-                    16,
-                )));
-            }
-            cells.push(Cell::from(alert.status.to_string()));
-            cells.push(Cell::from(
-                time_ago(alert.detected_at)
-                    .trim_end_matches(" ago")
-                    .to_owned(),
-            ));
-            Row::new(cells).style(selection(app, on))
-        });
-    f.render_widget(
-        Table::new(rows, widths).header(Row::new(labels).fg(accent(app)).bold()),
-        area,
-    );
-    if alerts.is_empty() {
-        f.render_widget(
-            "No recent alerts.",
-            Rect::new(area.x + 1, area.y + 1, area.width - 2, 1),
-        );
     }
 }
 

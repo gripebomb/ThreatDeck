@@ -138,6 +138,52 @@ fn summary(app: &App) -> (String, String) {
     }
 }
 
+fn age(ts: DateTime<Utc>) -> String {
+    time_ago(ts).trim_end_matches(" ago").to_owned()
+}
+
+type ContextColumn = (&'static str, u16, fn(&App, usize) -> String);
+
+// Only spend space on secondary fields when the primary text still has room.
+pub(super) fn context_column(screen: Screen, width: u16) -> Option<ContextColumn> {
+    match screen {
+        Feeds if width >= 88 => Some(("Tags", width / 4, |app, i| {
+            tag_names(&app.feeds_list[i].tags)
+        })),
+        Articles if width >= 100 => Some(("Author", 18, |app, i| {
+            app.articles_list[i].item.author.clone().unwrap_or_default()
+        })),
+        Indicators if width >= 96 => Some(("Risk", 5, |app, i| {
+            app.indicators_list[i]
+                .risk_score
+                .map_or_else(|| "—".into(), |v| v.to_string())
+        })),
+        EnrichmentQueue if width >= 88 => Some(("Attempts", 8, |app, i| {
+            app.enrichment_queue_list[i].attempt_count.to_string()
+        })),
+        Keywords if width >= 88 => Some(("Tags", width / 4, |app, i| {
+            tag_names(
+                app.keyword_tags
+                    .get(&app.keywords_list[i].id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            )
+        })),
+        Tags if width >= 60 => Some(("Description", width / 2, |app, i| {
+            app.tags_list[i].description.clone().unwrap_or_default()
+        })),
+        Logs if width >= 84 => Some(("Error", width / 3, |app, i| {
+            redact_diagnostic_text(
+                app.logs_list[i]
+                    .error_message
+                    .as_deref()
+                    .unwrap_or_default(),
+            )
+        })),
+        _ => None,
+    }
+}
+
 fn entry(app: &App, i: usize) -> Entry {
     let t = app.theme;
     match app.screen {
@@ -148,13 +194,12 @@ fn entry(app: &App, i: usize) -> Entry {
                 &feed.name,
                 row.status.label(),
                 feed_color(app, row.status),
-                format!(
-                    "{}   {}",
-                    feed.feed_type,
-                    feed.last_fetch_at
-                        .map(time_ago)
-                        .unwrap_or_else(|| "Never fetched".into())
-                ),
+                feed.feed_type,
+            )
+            .with_extra(
+                feed.last_fetch_at
+                    .map(age)
+                    .unwrap_or_else(|| "Never".into()),
             )
         }
         Articles => {
@@ -167,12 +212,9 @@ fn entry(app: &App, i: usize) -> Entry {
                     "● Unread"
                 },
                 if a.item.read { t.fg } else { t.success },
-                format!(
-                    "{}   {}",
-                    time_ago(a.item.published_at.unwrap_or(a.item.fetched_at)),
-                    a.feed_name
-                ),
+                age(a.item.published_at.unwrap_or(a.item.fetched_at)),
             )
+            .with_extra(&a.feed_name)
         }
         Indicators => {
             let r = &app.indicators_list[i];
@@ -180,12 +222,9 @@ fn entry(app: &App, i: usize) -> Entry {
                 &r.normalized_value,
                 indicator_type_label(r.indicator_type),
                 t.primary,
-                format!(
-                    "{} sightings   {}",
-                    r.sighting_count,
-                    time_ago(r.last_seen_at)
-                ),
+                r.sighting_count,
             )
+            .with_extra(age(r.last_seen_at))
         }
         EnrichmentQueue => {
             let j = &app.enrichment_queue_list[i];
@@ -195,16 +234,8 @@ fn entry(app: &App, i: usize) -> Entry {
                 "retrying" => t.warning,
                 _ => t.primary,
             };
-            Entry::new(
-                &j.indicator_value,
-                &j.status,
-                c,
-                format!(
-                    "{}   {}",
-                    j.provider_name,
-                    indicator_type_label(j.indicator_type)
-                ),
-            )
+            Entry::new(&j.indicator_value, &j.status, c, &j.provider_name)
+                .with_extra(indicator_type_label(j.indicator_type))
         }
         Keywords => {
             let k = &app.keywords_list[i];
@@ -212,12 +243,9 @@ fn entry(app: &App, i: usize) -> Entry {
                 &k.pattern,
                 k.criticality,
                 criticality_color(t, k.criticality),
-                format!(
-                    "{:?}   {}",
-                    k.match_type(),
-                    if k.enabled { "Enabled" } else { "Disabled" }
-                ),
+                format!("{:?}", k.match_type()),
             )
+            .with_extra(if k.enabled { "Enabled" } else { "Disabled" })
         }
         Tags => {
             let tag = &app.tags_list[i];
@@ -230,10 +258,7 @@ fn entry(app: &App, i: usize) -> Entry {
                 format!("#{}", tag.name),
                 "██",
                 c,
-                format!(
-                    "{} linked items",
-                    app.tag_usage_counts.get(&tag.id).copied().unwrap_or(0)
-                ),
+                app.tag_usage_counts.get(&tag.id).copied().unwrap_or(0),
             )
         }
         Logs => {
@@ -242,7 +267,7 @@ fn entry(app: &App, i: usize) -> Entry {
                 feed_name(app, l.feed_id),
                 l.status.label(),
                 feed_color(app, l.status),
-                time(Some(l.checked_at)),
+                l.checked_at.format("%Y-%m-%d %H:%M"),
             )
         }
         _ => unreachable!(),
@@ -252,15 +277,18 @@ fn entry(app: &App, i: usize) -> Entry {
 fn details(app: &App, i: usize) -> Vec<Line<'static>> {
     let r = entry(app, i);
     let c = accent(app);
+    let meta = match app.screen {
+        Feeds if r.extra == "Never" => format!("{} · Never fetched", r.meta),
+        Feeds => format!("{} · Fetched {} ago", r.meta, r.extra),
+        Articles => format!("{} ago · {}", r.meta, r.extra),
+        Indicators => format!("{} sightings · {} ago", r.meta, r.extra),
+        Tags => format!("{} linked items", r.meta),
+        Logs => format!("{} UTC", r.meta),
+        _ => format!("{} · {}", r.meta, r.extra),
+    };
     let mut lines = vec![
-        Line::from(vec![
-            r.label.fg(r.color).bold(),
-            "   ".into(),
-            r.meta.into(),
-        ]),
-        Line::default(),
         heading(r.title, app.theme.fg),
-        Line::default(),
+        Line::from(vec![r.label.fg(r.color), "  ".into(), meta.into()]),
     ];
     let field = |label: &str, value: String| super::field(label, value, app);
     match app.screen {
@@ -579,7 +607,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     let preview = if app.preview.expanded {
         area
     } else {
-        let [list, preview] = split(area);
+        let [list, preview] = list_split(area);
         queue(f, app, list, (idx, count), |i| entry(app, i));
         preview
     };

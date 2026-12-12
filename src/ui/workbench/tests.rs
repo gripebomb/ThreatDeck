@@ -166,6 +166,48 @@ fn dashboard_opens_selected_alert_and_respects_terminal_size() {
 }
 
 #[test]
+fn compact_lists_fill_the_pane_and_follow_the_selection() {
+    let mut app = app();
+    press(&mut app, Char('v'));
+    press(&mut app, Char('2'));
+    for (i, item) in app.feeds_list.iter_mut().enumerate() {
+        item.feed.name = format!("Feed-{i:03}");
+    }
+    for (w, h, capacity) in [(80, 24, 10), (120, 34, 27)] {
+        let view = screen(&mut app, w, h);
+        let lines = view.lines().collect::<Vec<_>>();
+        for i in 0..capacity {
+            assert!(lines[5 + i].contains(&format!("Feed-{i:03}")), "{view}");
+        }
+    }
+    press(&mut app, Char('G'));
+    let view = screen(&mut app, 120, 34);
+    let last = format!("Feed-{:03}", app.feeds_list.len() - 1);
+    assert!(
+        view.lines().nth(31).unwrap().contains(&format!("▌ {last}")),
+        "{view}"
+    );
+    assert!(view.matches(&last).count() >= 2);
+    let wide = screen(&mut app, 200, 40);
+    assert!(wide.lines().nth(4).unwrap().contains("Tags"));
+    press(&mut app, Char('3'));
+    for (i, item) in app.alerts_list.iter_mut().enumerate() {
+        item.alert.title = Some(format!("Alert-{i:03}"));
+    }
+    let view = screen(&mut app, 120, 34);
+    for i in 0..app.alerts_list.len().min(27) {
+        assert!(
+            view.lines()
+                .nth(5 + i)
+                .unwrap()
+                .contains(&format!("Alert-{i:03}")),
+            "{view}"
+        );
+    }
+    assert!(view.contains("Severity") && view.contains("Status") && view.contains("Age"));
+}
+
+#[test]
 fn preview_filter_and_editor_own_their_keys() {
     let mut app = app();
     press(&mut app, Char('2'));
@@ -248,6 +290,12 @@ fn populated_indicator_job_and_log_previews_show_local_details() {
         "{view}"
     );
     press(&mut app, Char('9'));
+    let wide = screen(&mut app, 200, 40);
+    assert!(
+        wide.lines().nth(5).unwrap().contains("request failed"),
+        "{wide}"
+    );
+    assert!(!wide.contains("DUMMY_TOKEN"));
     press(&mut app, Tab);
     let view = screen(&mut app, 80, 24);
     assert!(

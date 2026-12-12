@@ -2,9 +2,13 @@
 mod dashboard;
 mod forms;
 mod lists;
+mod rows;
 mod settings;
 #[cfg(test)]
 mod tests;
+
+use rows::queue;
+pub(super) use rows::{alert_title, alerts as alert_rows};
 
 use crate::{
     app::{App, InputMode},
@@ -217,6 +221,7 @@ struct Entry {
     label: String,
     color: Color,
     meta: String,
+    extra: String,
 }
 
 impl Entry {
@@ -226,46 +231,13 @@ impl Entry {
             label: clean(&label.to_string()),
             color,
             meta: clean(&meta.to_string()),
+            extra: String::new(),
         }
     }
-}
 
-fn queue(
-    f: &mut Frame,
-    app: &App,
-    area: Rect,
-    (selected, count): (usize, usize),
-    entry: impl Fn(usize) -> Entry,
-) {
-    let area = area.inner(Margin::new(1, 0));
-    let capacity = usize::from(area.height / 3);
-    let start = selected
-        .saturating_sub(capacity / 2)
-        .min(count.saturating_sub(capacity));
-    for (i, idx) in (start..count).take(capacity).enumerate() {
-        let row = entry(idx);
-        let on = idx == selected;
-        let rect = Rect::new(area.x, area.y + 1 + i as u16 * 3, area.width, 2);
-        let title = crate::ui::utils::truncate_for_display(
-            &row.title,
-            usize::from(area.width.saturating_sub(3)),
-        );
-        let width = area
-            .width
-            .saturating_sub(6 + Line::raw(&row.label).width() as u16);
-        let meta = crate::ui::utils::truncate_for_display(&row.meta, usize::from(width));
-        let text = vec![
-            Line::from(vec![
-                key(if on { "▌  " } else { "   " }, accent(app)),
-                title.bold(),
-            ]),
-            Line::from(vec![
-                key(if on { "▌  " } else { "   " }, accent(app)),
-                row.label.fg(row.color).bold(),
-                format!("   {meta}").into(),
-            ]),
-        ];
-        f.render_widget(Paragraph::new(text).style(selection(app, on)), rect);
+    fn with_extra(mut self, value: impl ToString) -> Self {
+        self.extra = clean(&value.to_string());
+        self
     }
 }
 
@@ -282,7 +254,11 @@ fn field(label: &str, value: impl ToString, app: &App) -> Line<'static> {
 
 fn panel(f: &mut Frame, area: Rect, app: &App, lines: Vec<Line<'static>>, scroll: u16) -> u16 {
     f.render_widget(Block::new().bg(app.theme.surface), area);
-    let inner = area.inner(Margin::new(2, 1));
+    let mut inner = area.inner(Margin::new(2, 1));
+    if area.height < 10 {
+        inner.y -= 1;
+        inner.height += 1;
+    }
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: true });
     let max = paragraph
         .line_count(inner.width)
@@ -304,6 +280,14 @@ fn panel(f: &mut Frame, area: Rect, app: &App, lines: Vec<Line<'static>>, scroll
         );
     }
     offset
+}
+
+pub(super) fn list_split(area: Rect) -> [Rect; 2] {
+    if area.width >= 104 {
+        Layout::horizontal([Percentage(54), Min(1)]).areas(area)
+    } else {
+        Layout::vertical([Percentage(60), Min(7)]).areas(area)
+    }
 }
 
 fn split(area: Rect) -> [Rect; 2] {

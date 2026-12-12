@@ -135,7 +135,7 @@ Press `v` or `V` on Dashboard to switch between Classic and Workbench for this s
 - **Filters and forms** — Press `/` to filter a list, Enter to keep the filter and Esc to clear it. In feed, keyword and tag editors, Tab moves between fields and `Ctrl+s` saves from any field.
 - **Settings** — Press `0` and use Tab to reach General. Lowercase `v` cycles the startup layout and `s` saves it. Uppercase `V` switches the session layout without changing the saved preference.
 
-Press `?` for help. The minimum terminal size is 80 columns by 24 rows.
+Workbench lists use one line per item. Wider panes show extra columns, including feed tags and log errors. Select a row to see its full text in the preview. Press `?` for help. The minimum terminal size is 80 columns by 24 rows.
 
 ### Viewing Alerts
 
