@@ -877,6 +877,7 @@ mod tests {
         let closed = app.db.get_alert(id).unwrap().unwrap();
         assert_eq!(closed.status, AlertStatus::Closed);
         assert_eq!(closed.disposition, AlertDisposition::FalsePositive);
+        assert!(closed.acknowledged_at.is_none());
         assert!(closed.closed_at.is_some() && closed.read);
         assert!(app.alerts_list.is_empty());
         assert!(app
@@ -891,6 +892,7 @@ mod tests {
         }
         let reopened = app.db.get_alert(id).unwrap().unwrap();
         assert_eq!(reopened.status, AlertStatus::Acknowledged);
+        assert!(reopened.acknowledged_at.is_some());
         assert!(reopened.closed_at.is_none());
         assert_eq!(
             app.db

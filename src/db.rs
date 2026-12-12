@@ -1833,7 +1833,9 @@ impl Db {
             |row| row.get(0),
         )?;
         self.conn.execute(
-            "UPDATE alerts SET status = 'Acknowledged', closed_at = NULL, closed_reason = NULL WHERE id = ?1",
+            "UPDATE alerts SET status = 'Acknowledged',
+                 acknowledged_at = COALESCE(acknowledged_at, CURRENT_TIMESTAMP),
+                 closed_at = NULL, closed_reason = NULL WHERE id = ?1",
             [alert_id],
         )?;
         self.insert_triage_event(
@@ -5330,11 +5332,19 @@ mod tests {
         assert!(alert.closed_at.is_some());
         assert_eq!(alert.closed_reason.as_deref(), Some("Verified benign"));
 
-        // Reopen
+        // Use an earlier timestamp so a same-second overwrite cannot pass.
+        let original = "2020-01-01 12:34:56";
+        db.conn
+            .execute(
+                "UPDATE alerts SET acknowledged_at = ?1 WHERE id = ?2",
+                params![original, alert_id],
+            )
+            .unwrap();
         db.reopen_alert(alert_id, Some("Re-opening for review"))
             .unwrap();
         let alert = db.get_alert(alert_id).unwrap().unwrap();
         assert_eq!(alert.status, AlertStatus::Acknowledged);
+        assert_eq!(alert.acknowledged_at, parse_ts(original));
         assert!(alert.closed_at.is_none());
 
         // Verify events
