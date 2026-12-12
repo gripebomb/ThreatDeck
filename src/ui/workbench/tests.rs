@@ -236,6 +236,35 @@ fn dashboard_palette_does_not_fall_back_to_an_unrelated_filtered_alert() {
 }
 
 #[test]
+fn dashboard_refreshes_the_selected_alert_and_counts_on_return() {
+    use crate::types::AlertStatus;
+    let mut app = app();
+    press(&mut app, Char('j'));
+    let id = app.dashboard_recent_alerts[app.dashboard_selected].alert.id;
+    app.db
+        .update_alert_status(id, AlertStatus::New, None)
+        .unwrap();
+    app.db.mark_alert_read(id, false).unwrap();
+    app.refresh_dashboard();
+    let unread = app.dashboard_stats.unread_alerts;
+    let new = app.dashboard_status_counts["New"];
+    screen(&mut app, 120, 34);
+    for key in [Enter, Char('A'), Esc] {
+        press(&mut app, key);
+    }
+    assert_eq!(app.screen, Screen::Dashboard);
+    let selected = &app.dashboard_recent_alerts[app.dashboard_selected].alert;
+    assert_eq!(selected.id, id);
+    assert_eq!(selected.status, AlertStatus::Acknowledged);
+    assert!(selected.read);
+    assert_eq!(app.dashboard_stats.unread_alerts, unread - 1);
+    assert_eq!(
+        app.dashboard_status_counts.get("New").copied().unwrap_or(0),
+        new - 1
+    );
+}
+
+#[test]
 fn dashboard_opens_selected_alert_and_respects_terminal_size() {
     for (w, h, layout) in [
         (80, 24, AlertLayout::Reader),

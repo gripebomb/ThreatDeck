@@ -484,6 +484,9 @@ impl App {
         self.preview = Default::default();
         if let Some(prev) = self.prev_screen.take() {
             self.screen = prev;
+            if prev == Screen::Dashboard {
+                self.refresh_dashboard();
+            }
         }
     }
 
