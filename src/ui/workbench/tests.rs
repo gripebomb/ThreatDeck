@@ -1,0 +1,221 @@
+use super::*;
+use crate::{
+    config::{AppConfig, Paths},
+    db::Db,
+    types::NewFeedItem,
+    ui::test_support::{press, screen},
+};
+use KeyCode::*;
+
+fn app() -> App {
+    let db = Db::new_in_memory_for_tests();
+    db.init_schema().unwrap();
+    let mut config = AppConfig::default();
+    config.auto_fetch.enabled = false;
+    let paths = Paths {
+        config_dir: Default::default(),
+        data_dir: Default::default(),
+        config_file: Default::default(),
+        db_file: Default::default(),
+    };
+    App::new(db, config, paths)
+}
+
+#[test]
+fn workbench_follows_all_ten_tabs_and_settings_sections() {
+    let mut app = app();
+    press(&mut app, Char('v'));
+    for (i, (tab, _, _)) in TABS.iter().enumerate() {
+        press(
+            &mut app,
+            Char(char::from_digit((i as u32 + 1) % 10, 10).unwrap()),
+        );
+        assert_eq!(app.screen, *tab);
+        for (w, h) in [(80, 24), (120, 34)] {
+            let view = screen(&mut app, w, h);
+            let title = if *tab == Screen::Alerts {
+                "Workbench".into()
+            } else {
+                tab.to_string()
+            };
+            assert!(view.lines().next().unwrap().contains("0 Set"), "{view}");
+            assert!(view.lines().nth(2).unwrap().contains(&title), "{view}");
+        }
+    }
+    press(&mut app, Tab);
+    assert!(screen(&mut app, 80, 24).contains("Delivery log"));
+    press(&mut app, Tab);
+    assert!(screen(&mut app, 80, 24).contains("Provider type"));
+    press(&mut app, Char('V'));
+    assert_eq!(app.workbench_state.layout, AlertLayout::Classic);
+    assert_eq!(app.config.alert_layout, AlertLayout::Classic);
+}
+
+#[test]
+fn dashboard_opens_selected_alert_and_respects_terminal_size() {
+    for (w, h, layout) in [
+        (80, 24, AlertLayout::Reader),
+        (120, 34, AlertLayout::Workbench),
+    ] {
+        let mut app = app();
+        press(&mut app, Char('V'));
+        press(&mut app, Char('j'));
+        let id = app.dashboard_recent_alerts[1].alert.id;
+        screen(&mut app, w, h);
+        press(&mut app, Enter);
+        assert_eq!(app.screen, Screen::Alerts);
+        assert_eq!(app.workbench_state.layout, layout);
+        assert_eq!(app.workbench_state.selected_alert_id(), Some(id));
+    }
+}
+
+#[test]
+fn preview_filter_and_editor_own_their_keys() {
+    let mut app = app();
+    press(&mut app, Char('2'));
+    press(&mut app, Char('v'));
+    press(&mut app, Char('j'));
+    press(&mut app, Tab);
+    assert!(app.preview.expanded);
+    press(&mut app, Char('j'));
+    assert_eq!(app.feeds_selected, 1);
+    press(&mut app, Esc);
+    assert!(!app.preview.expanded);
+    for k in [Char('/'), Char('v'), Char('1'), Enter] {
+        press(&mut app, k);
+    }
+    assert_eq!(app.feeds_filter, "v1");
+    press(&mut app, Esc);
+    assert!(app.feeds_filter.is_empty());
+    for k in [Char('a'), Char('v'), Tab, Char('1')] {
+        press(&mut app, k);
+    }
+    assert_eq!(app.feeds_form.name, "v");
+    assert_eq!(app.feeds_form.url, "1");
+    app.feeds_form.api_key = "test-secret".into();
+    let view = screen(&mut app, 80, 24);
+    assert!(
+        view.contains("Name *") && view.contains("Feed type"),
+        "{view}"
+    );
+    assert!(!view.contains("test-secret"));
+    press(&mut app, Esc);
+    press(&mut app, Esc);
+    assert!(!app.feeds_show_form);
+    assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);
+    assert_eq!(app.screen, Screen::Feeds);
+}
+
+#[test]
+fn populated_indicator_job_and_log_previews_show_local_details() {
+    let mut app = app();
+    let feed = app.feeds_list[0].feed.id;
+    let indicator = sentinel_ioc::ExtractedIndicator {
+        indicator_type: sentinel_ioc::IndicatorType::Domain,
+        value: "example.invalid".into(),
+        normalized_value: "example.invalid".into(),
+        source_field: "body".into(),
+        start_offset: 0,
+        end_offset: 15,
+        surrounding_text: "example.invalid in sample".into(),
+        confidence_hint: None,
+    };
+    let ids = app
+        .db
+        .store_extracted_indicators(&[indicator], None, None, Some(feed))
+        .unwrap();
+    app.db
+        .queue_enrichment_job(ids[0], app.settings_enrichment_providers[0].id, 50)
+        .unwrap();
+    app.db
+        .add_health_log(
+            feed,
+            crate::types::FeedStatus::Error,
+            Some("request failed: token=DUMMY_TOKEN"),
+        )
+        .unwrap();
+    press(&mut app, Char('v'));
+    press(&mut app, Char('5'));
+    let view = screen(&mut app, 120, 34);
+    assert!(
+        view.contains("Recent occurrences") && view.contains("example.invalid in sample"),
+        "{view}"
+    );
+    press(&mut app, Tab);
+    press(&mut app, Char('6'));
+    assert!(!app.preview.expanded);
+    let view = screen(&mut app, 120, 34);
+    assert!(
+        view.contains("example.invalid")
+            && view.contains("1 pending")
+            && view.contains("Next attempt"),
+        "{view}"
+    );
+    press(&mut app, Char('9'));
+    press(&mut app, Tab);
+    let view = screen(&mut app, 80, 24);
+    assert!(
+        view.contains("request failed") && !view.contains("DUMMY_TOKEN"),
+        "{view}"
+    );
+}
+
+#[test]
+fn keyword_test_uses_selected_rule_without_changing_it() {
+    let mut app = app();
+    for k in ['v', '7'] {
+        press(&mut app, Char(k));
+    }
+    let k = &mut app.keywords_list[0];
+    k.pattern = "v42".into();
+    k.is_regex = false;
+    k.enabled = false;
+    for k in ['t', 'v', '4', '2'] {
+        press(&mut app, Char(k));
+    }
+    assert!(screen(&mut app, 80, 24).contains("Matches   1"));
+    press(&mut app, Backspace);
+    assert!(screen(&mut app, 80, 24).contains("No match"));
+    press(&mut app, Esc);
+    assert!(!app.keywords_test_mode);
+    assert!(!app.keywords_list[0].enabled);
+    assert_eq!(app.screen, Screen::Keywords);
+    assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);
+}
+
+#[test]
+fn article_preview_leaves_read_state_unchanged_until_enter() {
+    let mut app = app();
+    app.db
+        .upsert_feed_item(&NewFeedItem {
+            feed_id: app.feeds_list[0].feed.id,
+            title: "Article preview test".into(),
+            url: None,
+            author: None,
+            summary: None,
+            content: Some("Cached article text".into()),
+            published_at: None,
+            content_hash: "preview-test".into(),
+            metadata_json: None,
+        })
+        .unwrap();
+    for code in ['3', 'v', 'v', '4'] {
+        press(&mut app, Char(code));
+    }
+    assert_eq!(app.workbench_state.layout, AlertLayout::Table);
+    app.articles_selected = app
+        .articles_list
+        .iter()
+        .position(|r| r.item.title == "Article preview test")
+        .unwrap();
+    assert!(screen(&mut app, 120, 34).contains("Cached article text"));
+    assert!(!app.articles_list[app.articles_selected].item.read);
+    press(&mut app, Enter);
+    assert!(app.articles_reader);
+    assert!(app.articles_list[app.articles_selected].item.read);
+    assert!(screen(&mut app, 80, 24).contains("Cached article text"));
+    press(&mut app, Esc);
+    assert!(!app.articles_reader);
+    press(&mut app, Char('3'));
+    assert_eq!(app.workbench_state.layout, AlertLayout::Table);
+}

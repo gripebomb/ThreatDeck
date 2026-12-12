@@ -14,61 +14,22 @@ use ratatui::{
         Layout, Rect,
     },
     style::{Color, Style, Stylize},
-    text::{Line, Span},
+    text::Line,
     widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap},
     Frame,
 };
 
-fn accent(app: &App) -> Color {
-    match app.workbench_state.layout {
-        AlertLayout::Workbench => app.theme.success,
-        AlertLayout::Reader => app.theme.secondary,
-        _ => app.theme.primary,
-    }
-}
-
-fn key(label: &str, color: Color) -> Span<'_> {
-    Span::styled(label, Style::new().fg(color).bold())
-}
-
-fn bar(f: &mut Frame, area: Rect, app: &App, line: Line, right: &str) {
-    let [left, end] =
-        Layout::horizontal([Min(1), Length(Line::raw(right).width() as u16 + 2)]).areas(area);
-    f.render_widget(line, left);
-    f.render_widget(Line::raw(right).fg(accent(app)), end);
-}
+use crate::ui::workbench::{self, accent, key, selection};
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     if area.width < 80 || area.height < 24 {
         return;
     }
-    let [nav, header, body, footer] =
-        Layout::vertical([Length(1), Length(3), Min(1), Length(2)]).areas(area);
     let theme = app.theme;
-    f.render_widget(Block::new().fg(theme.fg).bg(theme.bg), area);
-    f.render_widget(Block::new().bg(theme.surface), nav);
     let color = accent(app);
     let state = &app.workbench_state;
     let wide = !state.compact;
-    bar(
-        f,
-        nav,
-        app,
-        Line::from(vec![
-            key("  ▞▞ ThreatDeck   ", theme.success),
-            "1 Dashboard   2 Feeds   ".into(),
-            key(" 3 Alerts ", color).reversed(),
-            if wide {
-                "   4 Articles   5 Indicators   ".into()
-            } else {
-                "   ".into()
-            },
-            "0 Settings".into(),
-        ]),
-        ": Commands",
-    );
-
     let layout = state.layout;
     let count = state.alerts.len();
     let mut filters = Vec::new();
@@ -114,22 +75,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else {
         state.selected_alert_index + 1
     };
-    let [_, info, rule] = Layout::vertical([Length(1); 3]).areas(header);
-    bar(
+    let (body, footer) = workbench::shell(
         f,
-        info,
         app,
-        Line::from(vec![
-            format!("  {layout:?}    ").fg(color).bold(),
-            summary.into(),
-        ]),
+        &format!("{layout:?}"),
+        Line::raw(summary),
         &format!("{current} of {count}"),
-    );
-    f.render_widget(
-        Block::new()
-            .borders(Borders::TOP)
-            .border_style(theme.border),
-        rule,
     );
     draw_footer(f, app, footer);
     if count == 0 {
@@ -195,7 +146,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let state = &app.workbench_state;
-    let color = accent(app);
     let mut first = match state.focused_pane {
         AlertPane::List => vec![
             ("j/k", "Move"),
@@ -268,22 +218,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         };
         second.clear();
     }
-    let hints = |items: Vec<(&'static str, &'static str)>| {
-        Line::from(
-            items
-                .into_iter()
-                .flat_map(|(k, a)| [key(k, color), Span::raw(format!(" {a}   "))])
-                .collect::<Vec<_>>(),
-        )
-    };
-    f.render_widget(
-        Paragraph::new(vec![hints(first), hints(second)]).block(
-            Block::new()
-                .bg(app.theme.surface)
-                .padding(ratatui::widgets::Padding::horizontal(2)),
-        ),
-        area,
-    );
+    workbench::footer(f, app, area, &first, &second);
 }
 
 fn alert_title(item: &AlertWithMeta) -> String {
@@ -396,21 +331,6 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect, dense: bool) {
         table = table.header(Row::new(labels).fg(color).bold());
     }
     f.render_widget(table, Rect::new(area.x, top, area.width, area.height - 1));
-}
-
-fn selection(app: &App, on: bool) -> Style {
-    if !on {
-        return Style::default();
-    }
-    let t = app.theme;
-    let mut style = Style::new().bold();
-    if let (Color::Rgb(r, g, b), Color::Rgb(x, y, z)) = (t.bg, accent(app)) {
-        let blend = |a: u8, b: u8| ((a as u16 * 5 + b as u16) / 6) as u8;
-        style = style.bg(Color::Rgb(blend(r, x), blend(g, y), blend(b, z)));
-    } else {
-        style = style.reversed();
-    }
-    style
 }
 
 fn title(d: &AlertDetailViewModel, color: Color) -> Line<'static> {

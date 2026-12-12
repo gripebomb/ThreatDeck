@@ -811,22 +811,7 @@ mod tests {
         app
     }
 
-    fn screen(app: &mut App, width: u16, height: u16) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
-        terminal
-            .backend()
-            .buffer()
-            .content()
-            .chunks(width as usize)
-            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn press(app: &mut App, code: KeyCode) {
-        app.handle_key(KeyEvent::new(code, crossterm::event::KeyModifiers::NONE));
-    }
+    use crate::ui::test_support::{press, screen};
 
     #[test]
     fn layout_cycle_reader_and_refresh_keep_selection() {

@@ -279,7 +279,7 @@ fn last_delivery_label(
     }
 }
 
-fn delivery_status_color(
+pub(super) fn delivery_status_color(
     theme: &crate::theme::Theme,
     status: DeliveryStatus,
 ) -> ratatui::style::Color {
@@ -448,7 +448,7 @@ fn notif_field_count(tab: NotificationFormTab) -> usize {
     }
 }
 
-fn draw_notif_form(f: &mut Frame, app: &App) {
+pub(super) fn draw_notif_form(f: &mut Frame, app: &App) {
     let area = f.area();
     let form_width = 72u16.min(area.width.saturating_sub(4)).max(54);
     let form_height = 24u16.min(area.height.saturating_sub(2)).max(18);

@@ -57,7 +57,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_trend(f, app, main_chunks[2]);
 
     // Status bar
-    let status = Paragraph::new("[r] Refresh  [1-9,0] Navigate  [?] Help  [q] Quit")
+    let status = Paragraph::new("[v] Workbench  [r] Refresh  [1-9,0] Navigate  [?] Help  [q] Quit")
         .style(Style::default().fg(app.theme.muted));
     f.render_widget(status, chunks[2]);
 }
@@ -226,12 +226,12 @@ fn draw_trend(f: &mut Frame, app: &App, area: Rect) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(app.theme.border));
 
-    let text = match app.db.get_alert_trend(7) {
-        Ok(data) if !data.is_empty() => {
+    let text = match &app.dashboard_trend {
+        data if !data.is_empty() => {
             let max = data.iter().map(|(_, c)| *c).max().unwrap_or(1);
             let mut lines = vec![];
             for (day, count) in data {
-                let bar_len = ((count as f64 / max as f64) * 30.0) as usize;
+                let bar_len = ((*count as f64 / max as f64) * 30.0) as usize;
                 let bar = "█".repeat(bar_len);
                 lines.push(ratatui::text::Line::from(vec![
                     ratatui::text::Span::styled(

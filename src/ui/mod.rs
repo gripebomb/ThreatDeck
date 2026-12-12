@@ -11,6 +11,7 @@ pub mod logs;
 pub mod settings;
 pub mod tags;
 pub mod utils;
+pub mod workbench;
 
 use crate::app::App;
 use ratatui::{
@@ -34,22 +35,24 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         return;
     }
 
-    match app.screen {
-        crate::types::Screen::Dashboard => dashboard::draw(f, app),
-        crate::types::Screen::Feeds => feeds::draw(f, app),
-        crate::types::Screen::Alerts => alerts::draw(f, app),
-        crate::types::Screen::Articles => articles::draw(f, app),
-        crate::types::Screen::Indicators => indicators::draw(f, app),
-        crate::types::Screen::EnrichmentQueue => enrichment_queue::draw(f, app),
-        crate::types::Screen::Keywords => keywords::draw(f, app),
-        crate::types::Screen::Tags => tags::draw(f, app),
-        crate::types::Screen::Logs => logs::draw(f, app),
-        crate::types::Screen::Settings => settings::draw(f, app),
+    let modern = app.workbench_state.layout != crate::config::AlertLayout::Classic;
+    if modern && app.screen != crate::types::Screen::Alerts {
+        workbench::draw(f, app);
+    } else {
+        match app.screen {
+            crate::types::Screen::Dashboard => dashboard::draw(f, app),
+            crate::types::Screen::Feeds => feeds::draw(f, app),
+            crate::types::Screen::Alerts => alerts::draw(f, app),
+            crate::types::Screen::Articles => articles::draw(f, app),
+            crate::types::Screen::Indicators => indicators::draw(f, app),
+            crate::types::Screen::EnrichmentQueue => enrichment_queue::draw(f, app),
+            crate::types::Screen::Keywords => keywords::draw(f, app),
+            crate::types::Screen::Tags => tags::draw(f, app),
+            crate::types::Screen::Logs => logs::draw(f, app),
+            crate::types::Screen::Settings => settings::draw(f, app),
+        }
     }
-
-    let alert_header = app.screen == crate::types::Screen::Alerts
-        && app.workbench_state.layout != crate::config::AlertLayout::Classic;
-    if !alert_header {
+    if !modern {
         draw_nav_tabs(f, app);
     }
 
@@ -69,9 +72,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             crate::types::NotificationType::Warning => app.theme.warning,
             crate::types::NotificationType::Error => app.theme.error,
         };
-        if alert_header
-            && ratatui::text::Line::raw(msg.as_str()).width() <= usize::from(area.width - 4)
-        {
+        if modern && ratatui::text::Line::raw(msg.as_str()).width() <= usize::from(area.width - 4) {
             let text = ratatui::text::Line::styled(
                 crate::sanitize_terminal_text(msg),
                 Style::default().fg(color),
@@ -104,6 +105,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // Draw help overlay
     if app.show_help && app.screen == crate::types::Screen::Alerts {
         alerts::draw_help(f, app);
+    } else if app.show_help && modern {
+        workbench::draw_help(f, app);
     } else if app.show_help {
         let area = f.area();
         let help_area = ratatui::layout::Rect {
@@ -312,4 +315,28 @@ fn draw_tag_assignment(f: &mut Frame, app: &App) {
         )
         .style(Style::default().fg(app.theme.fg).bg(app.theme.surface));
     f.render_widget(list, popup);
+}
+
+#[cfg(test)]
+mod test_support {
+    use crate::app::App;
+    use crossterm::event::{KeyCode, KeyEvent};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    pub fn screen(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, crossterm::event::KeyModifiers::NONE));
+    }
 }

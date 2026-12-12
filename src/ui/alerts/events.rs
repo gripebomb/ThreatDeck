@@ -44,7 +44,7 @@ pub fn back(app: &mut App) -> bool {
 pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
     // ── Global keys (any pane) ──────────────────────────────────────────────
     match key.code {
-        KeyCode::Char('v') => {
+        KeyCode::Char('v' | 'V') => {
             let state = &mut app.workbench_state;
             state.set_layout(state.layout.next());
             return;

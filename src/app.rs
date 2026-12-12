@@ -61,6 +61,9 @@ pub struct App {
     pub pending_g: bool,
 
     // Dashboard
+    pub dashboard_selected: usize,
+    pub dashboard_trend: Vec<(String, i64)>,
+    pub preview: ui::workbench::Preview,
     pub dashboard_stats: Stats,
     pub dashboard_recent_alerts: Vec<AlertWithMeta>,
     pub dashboard_criticality_data: Vec<(Criticality, i64)>,
@@ -202,6 +205,9 @@ impl App {
             input_mode: InputMode::Normal,
             filter_active: false,
             pending_g: false,
+            dashboard_selected: 0,
+            dashboard_trend: Vec::new(),
+            preview: Default::default(),
             dashboard_stats: Stats::default(),
             dashboard_recent_alerts: Vec::new(),
             dashboard_criticality_data: Vec::new(),
@@ -453,6 +459,7 @@ impl App {
     }
 
     pub fn switch_screen(&mut self, screen: Screen) {
+        self.preview = Default::default();
         self.prev_screen = Some(self.screen);
         self.screen = screen;
         self.show_help = false;
@@ -476,6 +483,7 @@ impl App {
     }
 
     pub fn go_back(&mut self) {
+        self.preview = Default::default();
         if let Some(prev) = self.prev_screen.take() {
             self.screen = prev;
         }
@@ -516,6 +524,11 @@ impl App {
             return;
         }
 
+        if self.screen == Screen::Keywords && self.keywords_test_mode {
+            ui::keywords::handle_key(self, key);
+            return;
+        }
+
         // Modal shortcuts (notably 1/2) take precedence over screen navigation.
         if self.screen == Screen::Settings && self.settings_notif_form {
             ui::settings::handle_key(self, key);
@@ -542,8 +555,16 @@ impl App {
             return;
         }
 
+        if self.in_form() {
+            self.handle_screen_key(key);
+            return;
+        }
+        if ui::workbench::handle_key(self, key) {
+            return;
+        }
+
         match key.code {
-            KeyCode::Char('q') if !self.in_form() => self.running = false,
+            KeyCode::Char('q') => self.running = false,
             KeyCode::Char('1') => self.switch_screen(Screen::Dashboard),
             KeyCode::Char('2') => self.switch_screen(Screen::Feeds),
             KeyCode::Char('3') => self.switch_screen(Screen::Alerts),
@@ -1151,7 +1172,7 @@ impl App {
         if self.filter_active {
             self.clear_current_filter();
             self.filter_active = false;
-        } else if self.feeds_detail_view {
+        } else if self.screen == Screen::Feeds && self.feeds_detail_view {
             self.feeds_detail_view = false;
         } else if self.feeds_show_form {
             self.feeds_show_form = false;
@@ -1170,12 +1191,12 @@ impl App {
             self.triage_note_input.clear();
             self.triage_input_target = crate::types::TriageInputTarget::default();
             self.input_mode = InputMode::Normal;
-        } else if self.alerts_detail_view {
+        } else if self.screen == Screen::Alerts && self.alerts_detail_view {
             self.alerts_detail_view = false;
         } else if self.alerts_bulk_mode {
             self.alerts_bulk_mode = false;
             self.alerts_selected_bulk.clear();
-        } else if self.articles_reader {
+        } else if self.screen == Screen::Articles && self.articles_reader {
             self.articles_reader = false;
             self.refresh_articles();
         } else if self.keywords_show_form {
@@ -1247,6 +1268,14 @@ impl App {
     fn clear_current_filter(&mut self) {
         self.current_filter_mut().clear();
         self.refresh_current_filter_screen();
+    }
+
+    pub fn clear_saved_filter(&mut self) -> bool {
+        if self.current_filter_mut().is_empty() {
+            return false;
+        }
+        self.clear_current_filter();
+        true
     }
 
     fn refresh_current_filter_screen(&mut self) {
@@ -1455,6 +1484,7 @@ impl App {
     }
 
     pub fn refresh_dashboard(&mut self) {
+        self.dashboard_trend = self.db.get_alert_trend(7).unwrap_or_default();
         if let Ok(stats) = self.db.get_stats() {
             self.dashboard_stats = stats;
         }
@@ -1463,6 +1493,13 @@ impl App {
             ..AlertFilter::default()
         };
         if let Ok(alerts) = self.db.list_alerts(&filter) {
+            let previous = self
+                .dashboard_recent_alerts
+                .get(self.dashboard_selected)
+                .map(|a| a.alert.id);
+            self.dashboard_selected = previous
+                .and_then(|id| alerts.iter().position(|a| a.alert.id == id))
+                .unwrap_or(0);
             self.dashboard_recent_alerts = alerts;
         }
         if let Ok(dist) = self.db.get_criticality_distribution() {
