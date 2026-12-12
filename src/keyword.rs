@@ -1,6 +1,8 @@
 use crate::types::{Keyword, MatchResult};
 use anyhow::Result;
 use regex::Regex;
+use std::borrow::Cow;
+use std::ops::Range;
 
 /// A snapshot of the selected rule. Disabled rules can be tested without enabling them.
 pub struct KeywordTest {
@@ -61,81 +63,55 @@ impl KeywordEngine {
     }
 
     fn match_simple(content: &str, kw: &Keyword) -> Vec<MatchResult> {
-        if kw.pattern.is_empty() {
-            return Vec::new();
-        }
-
-        let mut results = Vec::new();
-        if kw.case_sensitive {
-            let pattern = kw.pattern.as_str();
-            let mut start = 0;
-            while start <= content.len() {
-                let Some(pos) = content[start..].find(pattern) else {
-                    break;
-                };
-                let absolute_start = start + pos;
-                let absolute_end = absolute_start + pattern.len();
-                results.push(Self::match_result(
-                    kw,
-                    &content[absolute_start..absolute_end],
-                    (absolute_start, absolute_end),
-                ));
-                // Advance by one full character: `absolute_start + 1` would land
-                // inside a multi-byte code point and panic on the next slice.
-                start = absolute_start + Self::first_char_len(&content[absolute_start..]);
-            }
-        } else {
-            // Lowercase per character to mirror how `content` is lowered
-            // below. `str::to_lowercase` applies context-sensitive special
-            // casing (e.g. Greek final sigma), which would not match the
-            // character-by-character lowering used for the haystack.
-            let pattern_lower: String = kw.pattern.chars().flat_map(char::to_lowercase).collect();
-            if pattern_lower.is_empty() {
-                return Vec::new();
-            }
-
-            // Lowercase each character individually. `str::to_lowercase` can
-            // change byte lengths (e.g. `İ` -> `i` + U+0307), so track for every
-            // byte in `lowered` the span of the original character that produced
-            // it. Matches in `lowered` are then mapped back to original spans.
-            let mut lowered = String::with_capacity(content.len());
-            let mut original_spans: Vec<(usize, usize)> = Vec::with_capacity(content.len());
-            for (original_start, ch) in content.char_indices() {
-                let original_end = original_start + ch.len_utf8();
-                for lower_ch in ch.to_lowercase() {
-                    lowered.push(lower_ch);
-                    for _ in 0..lower_ch.len_utf8() {
-                        original_spans.push((original_start, original_end));
-                    }
-                }
-            }
-
-            let mut start = 0;
-            while start <= lowered.len() {
-                let Some(pos) = lowered[start..].find(&pattern_lower) else {
-                    break;
-                };
-                let absolute_start = start + pos;
-                let absolute_end = absolute_start + pattern_lower.len();
-                let original_start = original_spans[absolute_start].0;
-                let original_end = original_spans[absolute_end - 1].1;
-                if content.is_char_boundary(original_start)
-                    && content.is_char_boundary(original_end)
-                {
-                    results.push(Self::match_result(
-                        kw,
-                        &content[original_start..original_end],
-                        (original_start, original_end),
-                    ));
-                }
-                start = absolute_start + Self::first_char_len(&lowered[absolute_start..]);
-            }
-        }
-        results
+        Self::simple_ranges(content, &kw.pattern, kw.case_sensitive)
+            .map(|range| {
+                let position = (range.start, range.end);
+                Self::match_result(kw, &content[range], position)
+            })
+            .collect()
     }
 
-    fn first_char_len(text: &str) -> usize {
-        text.chars().next().map(char::len_utf8).unwrap_or(1)
+    /// Return original UTF-8 byte ranges, including overlapping matches.
+    pub(crate) fn simple_ranges<'a>(
+        content: &'a str,
+        pattern: &'a str,
+        case_sensitive: bool,
+    ) -> impl Iterator<Item = Range<usize>> + 'a {
+        let (text, needle, spans) = if case_sensitive || pattern.is_empty() {
+            (Cow::Borrowed(content), Cow::Borrowed(pattern), None)
+        } else {
+            // Lower both sides per character to avoid context-sensitive casing
+            // (e.g. Greek final sigma). Map every lowered byte back to its
+            // original character, including expansions such as İ -> i + U+0307.
+            let pattern_lower: String = pattern.chars().flat_map(char::to_lowercase).collect();
+            let mut lowered = String::with_capacity(content.len());
+            let mut original_spans = Vec::with_capacity(content.len());
+            for (start, ch) in content.char_indices() {
+                let end = start + ch.len_utf8();
+                lowered.extend(ch.to_lowercase());
+                original_spans.resize(lowered.len(), (start, end));
+            }
+            (
+                Cow::Owned(lowered),
+                Cow::Owned(pattern_lower),
+                Some(original_spans),
+            )
+        };
+
+        let mut cursor = 0;
+        std::iter::from_fn(move || {
+            if needle.is_empty() {
+                return None;
+            }
+            let start = cursor + text[cursor..].find(needle.as_ref())?;
+            let end = start + needle.len();
+            // A single byte could land inside a multibyte character.
+            cursor = start + text[start..].chars().next()?.len_utf8();
+            Some(match &spans {
+                Some(spans) => spans[start].0..spans[end - 1].1,
+                None => start..end,
+            })
+        })
     }
 
     fn match_result(kw: &Keyword, matched: &str, position: (usize, usize)) -> MatchResult {

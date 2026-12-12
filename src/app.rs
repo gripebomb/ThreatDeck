@@ -2312,16 +2312,21 @@ impl App {
         let data = self.db.get_alert_report_data(alert_id).ok()??;
 
         // The stored excerpt can predate a keyword edit or end before the match.
-        let pattern = if data.keyword_match_type == "Regex" {
-            data.keyword_pattern.clone()
-        } else {
-            regex::escape(&data.keyword_pattern)
-        };
-        let snippet_match =
-            crate::keyword::KeywordEngine::compile_regex(&pattern, data.keyword_case_sensitive)
+        let snippet = &data.alert.content_snippet;
+        let pattern = &data.keyword_pattern;
+        let snippet_match = if data.keyword_match_type == "Regex" {
+            crate::keyword::KeywordEngine::compile_regex(pattern, data.keyword_case_sensitive)
                 .ok()
-                .and_then(|re| re.find(&data.alert.content_snippet).map(|m| m.range()))
-                .filter(|range| !range.is_empty());
+                .and_then(|re| re.find(snippet).map(|m| m.range()))
+                .filter(|range| !range.is_empty())
+        } else {
+            crate::keyword::KeywordEngine::simple_ranges(
+                snippet,
+                pattern,
+                data.keyword_case_sensitive,
+            )
+            .next()
+        };
         let detail = AlertDetailViewModel {
             snippet_match,
             id: data.alert.id,
@@ -2480,6 +2485,49 @@ mod tests {
         assert_eq!(bundle.detail.title, "Test Alert");
         assert_eq!(bundle.detail.feed_name, "Test");
         assert!(bundle.detail.metadata_json.is_some());
+        let _ = std::fs::remove_file(&app.paths.db_file);
+    }
+
+    #[test]
+    fn bundle_highlights_the_first_original_keyword_span() {
+        let (app, feed_id, keyword_id) = setup_app("bundle_unicode");
+        let snippet = "🔥 İstanbul i";
+        let id = app
+            .db
+            .create_alert(&AlertCreate {
+                feed_id,
+                keyword_id,
+                content_snippet: snippet.into(),
+                content_hash: "highlight".into(),
+                ..AlertCreate::default()
+            })
+            .unwrap();
+        for (pattern, is_regex, case_sensitive, expected) in [
+            ("i", false, false, Some("İ")),
+            ("i", false, true, Some("i")),
+            (".", false, false, None),
+            ("İst.+l", true, true, Some("İstanbul")),
+            ("[", true, false, None),
+            ("^", true, true, None),
+        ] {
+            app.db
+                .update_keyword(
+                    keyword_id,
+                    &crate::db::KeywordUpdate {
+                        pattern: Some(pattern.into()),
+                        is_regex: Some(is_regex),
+                        case_sensitive: Some(case_sensitive),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let detail = app.get_alert_workbench_bundle(id).unwrap().detail;
+            assert_eq!(
+                detail.snippet_match.map(|range| &snippet[range]),
+                expected,
+                "{pattern}"
+            );
+        }
         let _ = std::fs::remove_file(&app.paths.db_file);
     }
 
