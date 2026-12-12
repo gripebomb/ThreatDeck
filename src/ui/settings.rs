@@ -71,7 +71,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else if matches!(app.settings_tab, SettingsTab::Notifications) {
         "-- NORMAL -- [1-9,0] Nav  [Tab] Tabs  [j/k] Select  [Space] Toggle  [a/n] Add  [e] Edit  [d] Delete  [t] Test  [R] Retry  [l] Log scope  [r] Refresh  [?] Help  [q] Quit".to_string()
     } else {
-        "-- NORMAL -- [1-9,0] Nav  [Tab] Tabs  [Left/Right] Theme  [c] Certs  [f] Auto-fetch  [i/j/e/o] Toggles  [s] Save  [?] Help  [q] Quit".to_string()
+        "[Tab] Tabs  [←/→] Theme  [v] Alert layout  [s] Save  [?] Help  [q] Quit".to_string()
     };
     let status = Paragraph::new(status_text).style(Style::default().fg(app.theme.muted));
     f.render_widget(status, chunks[3]);
@@ -83,51 +83,39 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 }
 
 fn draw_general(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3), // theme
-            Constraint::Length(3), // retention
-            Constraint::Length(3), // preview
-            Constraint::Length(3), // ioc
-            Constraint::Length(3), // enrichment
-            Constraint::Length(3), // network
-            Constraint::Length(3), // auto fetch
-            Constraint::Length(5), // help
-        ])
-        .split(area);
-
-    let theme_names = crate::theme::theme_names().join(", ");
+    // Seven framed settings need 21 rows before the help text. Drop the
+    // frames together on shorter terminals so no setting loses its value.
+    let compact = area.height < 24;
+    let rows = if compact { 2 } else { 3 };
+    let chunks = Layout::vertical(
+        [Constraint::Length(rows); 7]
+            .into_iter()
+            .chain([Constraint::Min(2)]),
+    )
+    .split(area);
+    let setting = |text: String| {
+        let block = if compact {
+            Block::new().padding(ratatui::widgets::Padding::horizontal(1))
+        } else {
+            Block::bordered().border_style(app.theme.border)
+        };
+        Paragraph::new(text).block(block)
+    };
     let theme_text = format!(
-        "Theme: {} (available: {})",
-        app.settings_theme_name, theme_names
+        "Theme: {}  [←/→]     Alert layout: {:?}  [v]     [s] Save",
+        app.settings_theme_name, app.config.alert_layout
     );
-    let theme_para = Paragraph::new(theme_text).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(app.theme.border)),
-    );
-    f.render_widget(theme_para, chunks[0]);
+    f.render_widget(setting(theme_text), chunks[0]);
 
     let retention_text = format!("Alert retention: {} days", app.settings_retention_days);
-    let retention_para = Paragraph::new(retention_text).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(app.theme.border)),
-    );
-    f.render_widget(retention_para, chunks[1]);
+    f.render_widget(setting(retention_text), chunks[1]);
 
     let preview = if let Some(count) = app.settings_cleanup_preview {
         format!("Cleanup preview: {} alerts will be deleted", count)
     } else {
         "Press [p] to preview cleanup".to_string()
     };
-    let preview_para = Paragraph::new(preview).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(app.theme.border)),
-    );
-    f.render_widget(preview_para, chunks[2]);
+    f.render_widget(setting(preview), chunks[2]);
 
     let ioc_text = format!(
         "IOC extraction: {} | Raw JSON: {} | Max indicators/content: {}",
@@ -143,12 +131,7 @@ fn draw_general(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
         },
         app.config.ioc.max_indicators_per_content_item
     );
-    let ioc_para = Paragraph::new(ioc_text).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(app.theme.border)),
-    );
-    f.render_widget(ioc_para, chunks[3]);
+    f.render_widget(setting(ioc_text), chunks[3]);
 
     let enrichment_text = format!(
         "Enrichment queueing: {} | Only alert indicators: {}",
@@ -163,20 +146,10 @@ fn draw_general(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
             "no"
         }
     );
-    let enrichment_para = Paragraph::new(enrichment_text).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(app.theme.border)),
-    );
-    f.render_widget(enrichment_para, chunks[4]);
+    f.render_widget(setting(enrichment_text), chunks[4]);
 
     let network_text = format!("TLS trust store: {}", app.settings_tls_trust_store.label());
-    let network_para = Paragraph::new(network_text).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(app.theme.border)),
-    );
-    f.render_widget(network_para, chunks[5]);
+    f.render_widget(setting(network_text), chunks[5]);
 
     let auto_fetch_text = format!(
         "Auto fetch: {} | Fetch interval: {} min",
@@ -187,14 +160,9 @@ fn draw_general(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
         },
         app.settings_auto_fetch_interval
     );
-    let auto_fetch_para = Paragraph::new(auto_fetch_text).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(app.theme.border)),
-    );
-    f.render_widget(auto_fetch_para, chunks[6]);
+    f.render_widget(setting(auto_fetch_text), chunks[6]);
 
-    let help = Paragraph::new("Keys: [Left/Right/Space] Theme  [c] TLS trust  [-/+] Interval  [f] Auto-fetch  [i/j/e/o] Toggles  [p] Preview  [s] Save")
+    let help = Paragraph::new("[c] TLS trust  [-/+] Interval  [f] Auto-fetch  [p] Preview cleanup\n[i/j] Extraction and raw JSON  [e/o] Enrichment and alert-only mode")
         .style(Style::default().fg(app.theme.muted))
         .alignment(ratatui::layout::Alignment::Center);
     f.render_widget(help, chunks[7]);
@@ -759,6 +727,10 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Left if matches!(app.settings_tab, SettingsTab::General) => {
             cycle_theme(app, false);
         }
+        KeyCode::Char('v') if matches!(app.settings_tab, SettingsTab::General) => {
+            app.config.alert_layout = app.config.alert_layout.next();
+            app.workbench_state.set_layout(app.config.alert_layout);
+        }
         KeyCode::Char('i') if matches!(app.settings_tab, SettingsTab::General) => {
             app.config.ioc.enabled = !app.config.ioc.enabled;
             restart_auto_fetch_if_active(app);
@@ -860,8 +832,12 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             if tls_trust_store_changed && app.settings_auto_fetch_enabled {
                 app.restart_auto_fetch();
             }
-            let _ = crate::config::save_app_config(&app.paths.config_file, &app.config);
-            app.set_notification("Settings saved".to_string(), NotificationType::Success);
+            match crate::config::save_app_config(&app.paths.config_file, &app.config) {
+                Ok(()) => app.set_notification("Settings saved".into(), NotificationType::Success),
+                Err(err) => {
+                    app.set_notification(format!("Save failed: {err}"), NotificationType::Error)
+                }
+            }
         }
         _ => {}
     }

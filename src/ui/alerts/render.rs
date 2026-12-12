@@ -9,7 +9,7 @@ use ratatui::{layout::Rect, Frame};
 /// Render the split-pane alert workbench into the given area.
 ///
 /// Wide terminals get a three-pane split (list left, details top-right,
-/// context bottom-right). Narrow terminals get a single list pane.
+/// context bottom-right). Narrow terminals show the focused pane in full.
 /// Tiny/zero-size areas return safely without rendering.
 pub fn draw_workbench(f: &mut Frame, app: &App, area: Rect) {
     if area.width == 0 || area.height == 0 {
@@ -28,9 +28,10 @@ pub fn draw_workbench(f: &mut Frame, app: &App, area: Rect) {
             draw_alert_details(f, app, details, focused_pane == AlertPane::Details);
             draw_context_panel(f, app, context, focused_pane == AlertPane::Context);
         }
-        AlertWorkbenchLayout::Single { main } => {
-            // Narrow terminal: show just the list pane, always focused.
-            draw_alert_list(f, app, main, true);
-        }
+        AlertWorkbenchLayout::Single { main } => match focused_pane {
+            AlertPane::List => draw_alert_list(f, app, main, true),
+            AlertPane::Details => draw_alert_details(f, app, main, true),
+            AlertPane::Context => draw_context_panel(f, app, main, true),
+        },
     }
 }

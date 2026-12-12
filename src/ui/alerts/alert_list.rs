@@ -67,7 +67,17 @@ pub fn draw_alert_list(f: &mut Frame, app: &App, area: Rect, focused: bool) {
     let rows: Vec<Row> = alerts
         .iter()
         .map(|item| {
-            let read_mark = if item.read { "○" } else { "●" };
+            let read_mark = if app.alerts_bulk_mode {
+                if app.alerts_selected_bulk.contains(&item.id) {
+                    "[x]"
+                } else {
+                    "[ ]"
+                }
+            } else if item.read {
+                "○"
+            } else {
+                "●"
+            };
             let read_color = if item.read {
                 app.theme.muted
             } else {

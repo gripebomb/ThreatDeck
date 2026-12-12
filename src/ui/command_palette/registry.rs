@@ -260,7 +260,7 @@ pub static ALL_COMMANDS: &[Command] = &[
         aliases: &["open alert", "view alert"],
         keywords: &["alert", "open", "view", "detail"],
         availability: CommandAvailability::WhenAlertSelected,
-        action: CommandAction::Dispatch(AppAction::AlertMarkSelectedRead),
+        action: CommandAction::Dispatch(AppAction::AlertOpenSelected),
     },
     Command {
         id: CommandId::AlertMarkSelectedRead,

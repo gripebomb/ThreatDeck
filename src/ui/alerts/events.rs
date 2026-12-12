@@ -1,7 +1,7 @@
 //! Keyboard event handling for the split-pane alert workbench.
 //!
 //! Dispatches keys based on the focused pane:
-//! - List pane: alert selection (j/k/g/G/arrows), Enter to focus details
+//! - List focus: alert selection (j/k/gg/G/arrows), Enter opens Reader or focuses Classic details
 //! - Details pane: vertical scroll (j/k/arrows)
 //! - Context pane: tab switching ([/]), vertical scroll (j/k/arrows)
 //!
@@ -9,21 +9,78 @@
 //! work regardless of focused pane.
 
 use crate::app::App;
+use crate::config::AlertLayout;
 use crate::types::{Criticality, NotificationType, TriageEnumTarget};
 use crate::ui::alerts::state::{AlertContextTab, AlertPane};
 use crate::ui::list::{motion_from_key, move_selection};
 use crossterm::event::{KeyCode, KeyEvent};
 
+/// Consume Esc within Alerts before the application returns to the previous screen.
+pub fn back(app: &mut App) -> bool {
+    let state = &mut app.workbench_state;
+    if state.focused_pane != AlertPane::List {
+        state.focus_pane(AlertPane::List);
+    } else if state.layout == AlertLayout::Reader && !state.alerts.is_empty() {
+        state.toggle_reader();
+    } else if !app.alerts_filter.is_empty()
+        || app.alerts_filter_criticality.is_some()
+        || app.alerts_filter_status.is_some()
+        || app.alerts_filter_disposition.is_some()
+        || app.alerts_filter_unread_only
+    {
+        app.alerts_filter.clear();
+        app.alerts_filter_criticality = None;
+        app.alerts_filter_status = None;
+        app.alerts_filter_disposition = None;
+        app.alerts_filter_unread_only = false;
+        app.refresh_alerts();
+    } else {
+        return false;
+    }
+    true
+}
+
 /// Handle a key in workbench (normal) mode.
 pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
     // ── Global keys (any pane) ──────────────────────────────────────────────
     match key.code {
+        KeyCode::Char('v') => {
+            let state = &mut app.workbench_state;
+            state.set_layout(state.layout.next());
+            return;
+        }
+        KeyCode::Enter if app.workbench_state.layout != AlertLayout::Classic => {
+            app.workbench_state.toggle_reader();
+            return;
+        }
+        KeyCode::Char('[' | ']') if app.workbench_state.layout != AlertLayout::Classic => {
+            app.workbench_state.reveal_context();
+            handle_context_pane_key(app, key);
+            return;
+        }
         KeyCode::Tab => {
+            app.workbench_state.reveal_context();
             app.workbench_state.focus_next_pane();
             return;
         }
         KeyCode::BackTab => {
+            app.workbench_state.reveal_context();
             app.workbench_state.focus_prev_pane();
+            return;
+        }
+        KeyCode::Char(' ') => {
+            if let Some(a) = app.alerts_list.get(app.alerts_selected) {
+                match app.db.mark_alert_read(a.alert.id, !a.alert.read) {
+                    Ok(()) => {
+                        app.refresh_alerts();
+                        app.refresh_dashboard();
+                    }
+                    Err(err) => app.set_notification(
+                        format!("Read status unchanged: {err}"),
+                        NotificationType::Error,
+                    ),
+                }
+            }
             return;
         }
         KeyCode::Char('r') => {
@@ -96,7 +153,11 @@ pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
             );
             return;
         }
-        KeyCode::Char('d') => {
+        KeyCode::Char('d')
+            if !key
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL) =>
+        {
             if let Some(a) = app.alerts_list.get(app.alerts_selected) {
                 app.show_confirm =
                     Some(crate::types::ConfirmDialog::DeleteAlert { id: a.alert.id });
@@ -104,6 +165,10 @@ pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
             return;
         }
         KeyCode::Char('b') => {
+            if app.workbench_state.layout == AlertLayout::Reader {
+                app.workbench_state.toggle_reader();
+            }
+            app.workbench_state.focus_pane(AlertPane::List);
             app.alerts_bulk_mode = true;
             app.alerts_selected_bulk.clear();
             return;
@@ -172,19 +237,8 @@ fn handle_list_pane_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    match key.code {
-        KeyCode::Enter => {
-            app.workbench_state.focus_pane(AlertPane::Details);
-        }
-        KeyCode::Char(' ') => {
-            if let Some(a) = app.alerts_list.get(app.alerts_selected) {
-                let new_read = !a.alert.read;
-                let _ = app.db.mark_alert_read(a.alert.id, new_read);
-                app.refresh_alerts();
-                app.refresh_dashboard();
-            }
-        }
-        _ => {}
+    if key.code == KeyCode::Enter {
+        app.workbench_state.focus_pane(AlertPane::Details);
     }
 }
 

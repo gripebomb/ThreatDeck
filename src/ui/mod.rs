@@ -47,7 +47,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         crate::types::Screen::Settings => settings::draw(f, app),
     }
 
-    draw_nav_tabs(f, app);
+    let alert_header = app.screen == crate::types::Screen::Alerts
+        && app.workbench_state.layout != crate::config::AlertLayout::Classic;
+    if !alert_header {
+        draw_nav_tabs(f, app);
+    }
 
     // Draw global notification toast
     if let Some((msg, typ)) = &app.notification {
@@ -65,18 +69,28 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             crate::types::NotificationType::Warning => app.theme.warning,
             crate::types::NotificationType::Error => app.theme.error,
         };
-        let block = ratatui::widgets::Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .border_style(ratatui::style::Style::default().fg(color));
-        let paragraph = ratatui::widgets::Paragraph::new(msg.as_str())
-            .style(
-                ratatui::style::Style::default()
-                    .fg(app.theme.fg)
-                    .bg(app.theme.bg),
-            )
-            .block(block)
-            .wrap(ratatui::widgets::Wrap { trim: true });
-        f.render_widget(paragraph, toast_area);
+        if alert_header
+            && ratatui::text::Line::raw(msg.as_str()).width() <= usize::from(area.width - 4)
+        {
+            let text = ratatui::text::Line::styled(
+                crate::sanitize_terminal_text(msg),
+                Style::default().fg(color),
+            );
+            f.render_widget(text, Rect::new(2, 1, area.width - 4, 1));
+        } else {
+            let block = ratatui::widgets::Block::default()
+                .borders(ratatui::widgets::Borders::ALL)
+                .border_style(ratatui::style::Style::default().fg(color));
+            let paragraph = ratatui::widgets::Paragraph::new(msg.as_str())
+                .style(
+                    ratatui::style::Style::default()
+                        .fg(app.theme.fg)
+                        .bg(app.theme.bg),
+                )
+                .block(block)
+                .wrap(ratatui::widgets::Wrap { trim: true });
+            f.render_widget(paragraph, toast_area);
+        }
     }
 
     if app.tags_assignment_mode {
@@ -88,7 +102,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 
     // Draw help overlay
-    if app.show_help {
+    if app.show_help && app.screen == crate::types::Screen::Alerts {
+        alerts::draw_help(f, app);
+    } else if app.show_help {
         let area = f.area();
         let help_area = ratatui::layout::Rect {
             x: area.width / 4,

@@ -140,6 +140,7 @@ pub enum AppAction {
     FeedDisableSelected,
     AlertShowUnread,
     AlertShowCritical,
+    AlertOpenSelected,
     AlertMarkSelectedRead,
     AlertMarkSelectedUnread,
     AlertMarkVisibleRead,

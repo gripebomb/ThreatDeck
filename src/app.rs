@@ -186,6 +186,11 @@ impl App {
             prev_screen: None,
             db,
             theme,
+            workbench_state: {
+                let mut state = AlertWorkbenchState::new();
+                state.set_layout(config.alert_layout);
+                state
+            },
             config,
             paths,
             running: true,
@@ -228,7 +233,6 @@ impl App {
             triage_enum_selected: 0,
             triage_note_input_mode: false,
             triage_note_input: String::new(),
-            workbench_state: AlertWorkbenchState::default(),
             workbench_bundle: None,
             triage_input_target: crate::types::TriageInputTarget::default(),
             articles_list: Vec::new(),
@@ -518,6 +522,17 @@ impl App {
             return;
         }
 
+        // Alert prompts own digits and Esc, including while a note is being typed.
+        if self.screen == Screen::Alerts
+            && (self.triage_note_input_mode
+                || self.triage_enum_select_mode
+                || self.triage_history_view
+                || self.alerts_bulk_mode)
+        {
+            ui::alerts::handle_key(self, key);
+            return;
+        }
+
         if self.input_mode == InputMode::Typing {
             if key.code == KeyCode::Esc {
                 self.input_mode = InputMode::Normal;
@@ -767,6 +782,17 @@ impl App {
                     "Showing critical alerts".to_string(),
                     crate::types::NotificationType::Info,
                 );
+            }
+            AppAction::AlertOpenSelected => {
+                if self.screen != Screen::Alerts {
+                    self.switch_screen(Screen::Alerts);
+                }
+                let state = &mut self.workbench_state;
+                if state.layout == crate::config::AlertLayout::Classic {
+                    state.focus_pane(AlertPane::Details);
+                } else {
+                    state.set_layout(crate::config::AlertLayout::Reader);
+                }
             }
             AppAction::AlertMarkSelectedRead => {
                 if let Some(a) = self.alerts_list.get(self.alerts_selected) {
@@ -1116,6 +1142,12 @@ impl App {
     }
 
     fn handle_esc(&mut self) {
+        if self.screen == Screen::Alerts
+            && !self.alerts_detail_view
+            && ui::alerts::events::back(self)
+        {
+            return;
+        }
         if self.filter_active {
             self.clear_current_filter();
             self.filter_active = false;
@@ -1517,11 +1549,11 @@ impl App {
                 self.workbench_state.selected_alert_index = idx;
             }
         }
-        self.alerts_selected = self.workbench_state.selected_alert_index;
-        self.workbench_bundle = self
-            .workbench_state
-            .selected_alert_id()
-            .and_then(|id| self.get_alert_workbench_bundle(id));
+        if self.workbench_state.selected_alert_id() != prev_id {
+            self.workbench_state.reset_scroll();
+            self.workbench_state.reset_ioc_selection();
+        }
+        self.refresh_workbench_bundle();
     }
 
     /// Reload only the workbench bundle for the current selection,
@@ -1532,6 +1564,11 @@ impl App {
             .workbench_state
             .selected_alert_id()
             .and_then(|id| self.get_alert_workbench_bundle(id));
+        self.workbench_state.clamp_ioc_selection(
+            self.workbench_bundle
+                .as_ref()
+                .map_or(0, |b| b.indicators.len()),
+        );
     }
 
     /// Export the selected alert as a Markdown report.
@@ -1683,7 +1720,13 @@ impl App {
         if self.screen != Screen::Alerts {
             self.switch_screen(Screen::Alerts);
         }
-        self.workbench_state.focused_pane = pane;
+        let state = &mut self.workbench_state;
+        if pane == AlertPane::List && state.layout == crate::config::AlertLayout::Reader {
+            state.toggle_reader();
+        } else if pane != AlertPane::List {
+            state.reveal_context();
+        }
+        state.focused_pane = pane;
     }
 
     /// Switch the context panel tab. Navigates to Alerts first if needed.
@@ -1691,6 +1734,7 @@ impl App {
         if self.screen != Screen::Alerts {
             self.switch_screen(Screen::Alerts);
         }
+        self.workbench_state.reveal_context();
         self.workbench_state.active_context_tab = tab;
         self.workbench_state.context_scroll = 0;
     }
@@ -2204,7 +2248,19 @@ impl App {
     pub fn get_alert_workbench_bundle(&self, alert_id: i64) -> Option<AlertWorkbenchBundle> {
         let data = self.db.get_alert_report_data(alert_id).ok()??;
 
+        // The stored excerpt can predate a keyword edit or end before the match.
+        let pattern = if data.keyword_match_type == "Regex" {
+            data.keyword_pattern.clone()
+        } else {
+            regex::escape(&data.keyword_pattern)
+        };
+        let snippet_match =
+            crate::keyword::KeywordEngine::compile_regex(&pattern, data.keyword_case_sensitive)
+                .ok()
+                .and_then(|re| re.find(&data.alert.content_snippet).map(|m| m.range()))
+                .filter(|range| !range.is_empty());
         let detail = AlertDetailViewModel {
+            snippet_match,
             id: data.alert.id,
             title: data.alert.title.clone().unwrap_or_default(),
             content_snippet: data.alert.content_snippet.clone(),

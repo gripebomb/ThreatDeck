@@ -1,3 +1,4 @@
+use crate::config::AlertLayout;
 use crate::types::{AlertDisposition, AlertListItem, AlertStatus, Criticality};
 
 /// Which pane of the alert workbench is focused.
@@ -46,6 +47,9 @@ pub struct AlertFilterState {
 /// managed by the App layer and loaded on selection change.
 #[derive(Debug, Clone)]
 pub struct AlertWorkbenchState {
+    pub layout: AlertLayout,
+    return_layout: AlertLayout,
+    pub compact: bool,
     pub alerts: Vec<AlertListItem>,
     pub focused_pane: AlertPane,
     pub active_context_tab: AlertContextTab,
@@ -62,6 +66,9 @@ impl AlertWorkbenchState {
     /// Create a new state with empty alert list and default values.
     pub fn new() -> Self {
         Self {
+            layout: AlertLayout::Classic,
+            return_layout: AlertLayout::Workbench,
+            compact: false,
             alerts: Vec::new(),
             focused_pane: AlertPane::default(),
             active_context_tab: AlertContextTab::default(),
@@ -72,6 +79,34 @@ impl AlertWorkbenchState {
             list_scroll: 0,
             detail_scroll: 0,
             context_scroll: 0,
+        }
+    }
+
+    pub fn set_layout(&mut self, layout: AlertLayout) {
+        if matches!(self.layout, AlertLayout::Workbench | AlertLayout::Table) {
+            self.return_layout = self.layout;
+        }
+        self.layout = layout;
+        self.focused_pane = AlertPane::List;
+        self.detail_scroll = 0;
+    }
+
+    pub fn toggle_reader(&mut self) {
+        if self.layout == AlertLayout::Reader {
+            self.set_layout(self.return_layout);
+        } else if self.selected_alert_id().is_some() {
+            self.set_layout(AlertLayout::Reader);
+        }
+    }
+
+    /// When the list takes the full width, show the focused pane in Reader.
+    /// Preserve focus and scroll position if this was triggered by a resize.
+    pub fn reveal_context(&mut self) {
+        if self.layout == AlertLayout::Table
+            || (self.layout == AlertLayout::Workbench && self.compact)
+        {
+            self.return_layout = self.layout;
+            self.layout = AlertLayout::Reader;
         }
     }
 
