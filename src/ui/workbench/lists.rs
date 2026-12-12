@@ -567,7 +567,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
                 ("j/k", "Move"),
                 ("Tab", "Expand"),
                 ("/", "Filter"),
-                ("v", "Layout"),
+                ("v", "Classic"),
                 ("?", "Help"),
             ],
             actions(app.screen),

@@ -162,7 +162,17 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         AlertPane::Details => vec![("j/k", "Scroll text"), ("Esc", "Alerts")],
         AlertPane::Context => vec![("j/k", "Context"), ("Esc", "Alerts")],
     };
-    first.extend([("v", "Layout"), ("Tab", "Focus"), ("?", "Help")]);
+    let list = if state.layout == AlertLayout::Table {
+        "Workbench"
+    } else {
+        "Table"
+    };
+    first.extend([
+        ("v", "Classic"),
+        ("L", list),
+        ("Tab", "Focus"),
+        ("?", "Help"),
+    ]);
     let mut second = vec![
         ("A", "Acknowledge"),
         ("I", "Investigate"),
@@ -189,7 +199,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         first = vec![
             ("/", "Filter"),
             ("Esc", "Back"),
-            ("v", "Layout"),
+            ("v", "Classic"),
+            ("L", list),
             ("?", "Help"),
         ];
         second.clear();
@@ -463,8 +474,8 @@ pub fn draw_help(f: &mut Frame, app: &App) {
         "Enter       Open Reader / return to the list"
     };
     let help = [
-        "v           Cycle Classic, Workbench, Table, Reader",
-        "0           Settings → General → v to set startup layout, s to save",
+        "v           Switch Workbench / Classic     L   Toggle Table",
+        "0           Settings → General → L to set startup layout, s to save",
         "j/k  ↑/↓    Move through alerts or scroll the focused pane",
         open,
         "Tab / ⇧Tab  Next / previous focus     [ ]   Change context tab",

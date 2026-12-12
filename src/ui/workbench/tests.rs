@@ -24,12 +24,19 @@ fn app() -> App {
 #[test]
 fn workbench_follows_all_ten_tabs_and_settings_sections() {
     let mut app = app();
-    press(&mut app, Char('v'));
+    assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);
     for (i, (tab, _, _)) in TABS.iter().enumerate() {
         press(
             &mut app,
             Char(char::from_digit((i as u32 + 1) % 10, 10).unwrap()),
         );
+        assert_eq!(app.screen, *tab);
+        press(&mut app, Char('v'));
+        assert_eq!(app.workbench_state.layout, AlertLayout::Classic);
+        assert_eq!(app.config.alert_layout, AlertLayout::Workbench);
+        assert!(screen(&mut app, 120, 34).contains("[1] Dashboard"));
+        press(&mut app, Char('v'));
+        assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);
         assert_eq!(app.screen, *tab);
         for (w, h) in [(80, 24), (120, 34)] {
             let view = screen(&mut app, w, h);
@@ -48,13 +55,28 @@ fn workbench_follows_all_ten_tabs_and_settings_sections() {
     assert!(screen(&mut app, 80, 24).contains("Provider type"));
     press(&mut app, Char('V'));
     assert_eq!(app.workbench_state.layout, AlertLayout::Classic);
-    assert_eq!(app.config.alert_layout, AlertLayout::Classic);
+    assert_eq!(app.config.alert_layout, AlertLayout::Workbench);
+}
+
+#[test]
+fn session_switch_from_reader_keeps_the_current_alert_and_startup_layout() {
+    let mut app = app();
+    for code in [Char('3'), Char('j'), Enter] {
+        press(&mut app, code);
+    }
+    assert_eq!(app.workbench_state.layout, AlertLayout::Reader);
+    let selected = app.workbench_state.selected_alert_id().unwrap();
+    press(&mut app, Char('v'));
+    assert_eq!(app.workbench_state.layout, AlertLayout::Classic);
+    press(&mut app, Char('V'));
+    assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);
+    assert_eq!(app.workbench_state.selected_alert_id(), Some(selected));
+    assert_eq!(app.config.alert_layout, AlertLayout::Workbench);
 }
 
 #[test]
 fn dashboard_keeps_summary_above_dense_rows_and_seven_days_below() {
     let mut app = app();
-    press(&mut app, Char('v'));
     app.dashboard_stats.total_feeds = 95;
     app.dashboard_stats.healthy_feeds = 59;
     app.dashboard_stats.total_alerts = 27770;
@@ -131,7 +153,6 @@ fn dashboard_keeps_summary_above_dense_rows_and_seven_days_below() {
 #[test]
 fn dashboard_scrolls_through_recent_alerts_and_handles_empty_data() {
     let mut app = app();
-    press(&mut app, Char('v'));
     let last = app.dashboard_recent_alerts.last_mut().unwrap();
     last.alert.title = Some("Last row".into());
     press(&mut app, Char('G'));
@@ -154,7 +175,6 @@ fn dashboard_opens_selected_alert_and_respects_terminal_size() {
         (120, 34, AlertLayout::Workbench),
     ] {
         let mut app = app();
-        press(&mut app, Char('V'));
         press(&mut app, Char('j'));
         let id = app.dashboard_recent_alerts[1].alert.id;
         screen(&mut app, w, h);
@@ -168,7 +188,6 @@ fn dashboard_opens_selected_alert_and_respects_terminal_size() {
 #[test]
 fn compact_lists_fill_the_pane_and_follow_the_selection() {
     let mut app = app();
-    press(&mut app, Char('v'));
     press(&mut app, Char('2'));
     for (i, item) in app.feeds_list.iter_mut().enumerate() {
         item.feed.name = format!("Feed-{i:03}");
@@ -211,7 +230,6 @@ fn compact_lists_fill_the_pane_and_follow_the_selection() {
 fn preview_filter_and_editor_own_their_keys() {
     let mut app = app();
     press(&mut app, Char('2'));
-    press(&mut app, Char('v'));
     press(&mut app, Char('j'));
     press(&mut app, Tab);
     assert!(app.preview.expanded);
@@ -272,7 +290,6 @@ fn populated_indicator_job_and_log_previews_show_local_details() {
             Some("request failed: token=DUMMY_TOKEN"),
         )
         .unwrap();
-    press(&mut app, Char('v'));
     press(&mut app, Char('5'));
     let view = screen(&mut app, 120, 34);
     assert!(
@@ -307,9 +324,7 @@ fn populated_indicator_job_and_log_previews_show_local_details() {
 #[test]
 fn keyword_test_uses_selected_rule_without_changing_it() {
     let mut app = app();
-    for k in ['v', '7'] {
-        press(&mut app, Char(k));
-    }
+    press(&mut app, Char('7'));
     let k = &mut app.keywords_list[0];
     k.pattern = "v42".into();
     k.is_regex = false;
@@ -343,7 +358,7 @@ fn article_preview_leaves_read_state_unchanged_until_enter() {
             metadata_json: None,
         })
         .unwrap();
-    for code in ['3', 'v', 'v', '4'] {
+    for code in ['3', 'L', '4'] {
         press(&mut app, Char(code));
     }
     assert_eq!(app.workbench_state.layout, AlertLayout::Table);

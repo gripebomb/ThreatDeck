@@ -125,7 +125,7 @@ fn draw_classic(f: &mut Frame, app: &App) {
             }
         }
     } else {
-        "[v] Layout  [Tab] Focus  [r] Refresh  [Space] Read  [/] Filter  [?] Help"
+        "[v] Workbench  [L] Table  [Tab] Focus  [r] Refresh  [/] Filter  [?] Help"
     };
     let status = Paragraph::new(status_text).style(Style::default().fg(app.theme.muted));
     f.render_widget(status, chunks[2]);
@@ -814,13 +814,12 @@ mod tests {
     use crate::ui::test_support::{press, screen};
 
     #[test]
-    fn layout_cycle_reader_and_refresh_keep_selection() {
+    fn layout_toggle_reader_and_refresh_keep_selection() {
         use crate::config::AlertLayout;
         use KeyCode::*;
         let path = temp_db_path("layout_cycle");
         let mut app = setup_app_with_alerts(32, &path);
-        assert_eq!(app.workbench_state.layout, AlertLayout::Classic);
-        press(&mut app, Char('v'));
+        assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);
         press(&mut app, Char('G'));
         let selected = app.workbench_state.selected_alert_id().unwrap();
         let title = app.alerts_list[app.alerts_selected]
@@ -843,14 +842,17 @@ mod tests {
         assert!(screen(&mut app, 80, 24).contains("BREACH"));
         press(&mut app, Esc);
         assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);
-        press(&mut app, Char('v'));
+        press(&mut app, Char('L'));
         assert!(screen(&mut app, 120, 34).contains("Owner"));
+        let table = screen(&mut app, 80, 24);
+        assert!(table.contains("L Workbench") && table.contains("? Help"));
         press(&mut app, Enter);
         press(&mut app, Char('r'));
         assert!(screen(&mut app, 120, 34).contains("Triage"));
         press(&mut app, Esc);
         assert_eq!(app.workbench_state.layout, AlertLayout::Table);
-        press(&mut app, Char('v'));
+        press(&mut app, Char('L'));
+        assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);
         press(&mut app, Char('v'));
         assert_eq!(app.workbench_state.layout, AlertLayout::Classic);
         assert_eq!(app.workbench_state.selected_alert_id(), Some(selected));
@@ -865,7 +867,6 @@ mod tests {
         let path = temp_db_path("reader_triage");
         let mut app = setup_app_with_alerts(3, &path);
         for k in [
-            Char('v'),
             Enter,
             Char('j'),
             Char('I'),
@@ -907,7 +908,6 @@ mod tests {
         use KeyCode::*;
         let path = temp_db_path("resize_context");
         let mut app = setup_app_with_alerts(4, &path);
-        press(&mut app, Char('v'));
         screen(&mut app, 120, 34);
         press(&mut app, BackTab);
         press(&mut app, Char(']'));
@@ -936,18 +936,18 @@ mod tests {
         let config_path = config_dir.join("config.toml");
         app.paths.config_file = config_path.clone();
         press(&mut app, Char('0'));
-        assert!(screen(&mut app, 80, 24).contains("Alert layout: Classic"));
-        press(&mut app, Char('v'));
         assert!(screen(&mut app, 80, 24).contains("Alert layout: Workbench"));
+        press(&mut app, Char('L'));
+        assert!(screen(&mut app, 80, 24).contains("Alert layout: Classic"));
         press(&mut app, Char('s'));
         press(&mut app, Char('3'));
         press(&mut app, Char('v'));
-        assert_eq!(app.workbench_state.layout, AlertLayout::Table);
-        assert_eq!(app.config.alert_layout, AlertLayout::Workbench);
+        assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);
+        assert_eq!(app.config.alert_layout, AlertLayout::Classic);
         let config = load_app_config(&config_path).unwrap();
-        assert_eq!(config.alert_layout, AlertLayout::Workbench);
+        assert_eq!(config.alert_layout, AlertLayout::Classic);
         let reopened = App::new(app.db, config, app.paths);
-        assert_eq!(reopened.workbench_state.layout, AlertLayout::Workbench);
+        assert_eq!(reopened.workbench_state.layout, AlertLayout::Classic);
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir(config_dir);

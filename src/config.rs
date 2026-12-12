@@ -44,8 +44,8 @@ impl Default for AppConfig {
 #[serde(rename_all = "lowercase")]
 pub enum AlertLayout {
     #[default]
-    Classic,
     Workbench,
+    Classic,
     Table,
     Reader,
 }
@@ -53,10 +53,10 @@ pub enum AlertLayout {
 impl AlertLayout {
     pub fn next(self) -> Self {
         match self {
-            Self::Classic => Self::Workbench,
-            Self::Workbench => Self::Table,
+            Self::Workbench => Self::Classic,
+            Self::Classic => Self::Table,
             Self::Table => Self::Reader,
-            Self::Reader => Self::Classic,
+            Self::Reader => Self::Workbench,
         }
     }
 }
@@ -350,10 +350,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn alert_layout_preserves_legacy_default_and_round_trips() {
+    fn alert_layout_defaults_to_workbench_and_round_trips_saved_choices() {
         let mut config = toml::from_str::<AppConfig>("theme = 'dark'").unwrap();
-        assert_eq!(config.alert_layout, AlertLayout::Classic);
-        for value in ["workbench", "table", "reader", "classic"] {
+        assert_eq!(AppConfig::default().alert_layout, AlertLayout::Workbench);
+        assert_eq!(config.alert_layout, AlertLayout::Workbench);
+        for value in ["classic", "table", "reader", "workbench"] {
             config.alert_layout = config.alert_layout.next();
             let encoded = toml::to_string(&config).unwrap();
             assert!(encoded.contains(&format!("alert_layout = \"{value}\"")));

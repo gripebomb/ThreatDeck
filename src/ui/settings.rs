@@ -71,7 +71,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else if matches!(app.settings_tab, SettingsTab::Notifications) {
         "-- NORMAL -- [1-9,0] Nav  [Tab] Tabs  [j/k] Select  [Space] Toggle  [a/n] Add  [e] Edit  [d] Delete  [t] Test  [R] Retry  [l] Log scope  [r] Refresh  [?] Help  [q] Quit".to_string()
     } else {
-        "[Tab] Tabs  [←/→] Theme  [v] Alert layout  [s] Save  [?] Help  [q] Quit".to_string()
+        "[Tab] Tabs  [←/→] Theme  [L] Startup layout  [s] Save  [v] Workbench  [?] Help".to_string()
     };
     let status = Paragraph::new(status_text).style(Style::default().fg(app.theme.muted));
     f.render_widget(status, chunks[3]);
@@ -102,7 +102,7 @@ fn draw_general(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
         Paragraph::new(text).block(block)
     };
     let theme_text = format!(
-        "Theme: {}  [←/→]     Alert layout: {:?}  [v]     [s] Save",
+        "Theme: {}  [←/→]     Alert layout: {:?}  [L]     [s] Save",
         app.settings_theme_name, app.config.alert_layout
     );
     f.render_widget(setting(theme_text), chunks[0]);
@@ -727,7 +727,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Left if matches!(app.settings_tab, SettingsTab::General) => {
             cycle_theme(app, false);
         }
-        KeyCode::Char('v') if matches!(app.settings_tab, SettingsTab::General) => {
+        KeyCode::Char('L') if matches!(app.settings_tab, SettingsTab::General) => {
             app.config.alert_layout = app.config.alert_layout.next();
             app.workbench_state.set_layout(app.config.alert_layout);
         }

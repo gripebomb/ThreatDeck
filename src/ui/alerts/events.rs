@@ -44,9 +44,13 @@ pub fn back(app: &mut App) -> bool {
 pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
     // ── Global keys (any pane) ──────────────────────────────────────────────
     match key.code {
-        KeyCode::Char('v' | 'V') => {
+        KeyCode::Char('L') => {
             let state = &mut app.workbench_state;
-            state.set_layout(state.layout.next());
+            state.set_layout(if state.layout == AlertLayout::Table {
+                AlertLayout::Workbench
+            } else {
+                AlertLayout::Table
+            });
             return;
         }
         KeyCode::Enter if app.workbench_state.layout != AlertLayout::Classic => {
@@ -613,10 +617,11 @@ mod tests {
     }
 
     #[test]
-    fn enter_from_list_focuses_details() {
+    fn classic_enter_from_list_focuses_details() {
         let path = temp_db_path("enter");
         let _ = std::fs::remove_file(&path);
         let mut app = setup_app(2, &path);
+        app.workbench_state.set_layout(AlertLayout::Classic);
         assert_eq!(app.workbench_state.focused_pane, AlertPane::List);
         handle_workbench_key(&mut app, make_key(KeyCode::Enter));
         assert_eq!(app.workbench_state.focused_pane, AlertPane::Details);

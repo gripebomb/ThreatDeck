@@ -25,7 +25,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         General => (
             &[
                 ("←/→", "Theme"),
-                ("v", "Startup layout"),
+                ("L", "Startup layout"),
                 ("s", "Save"),
                 ("Tab", "Section"),
                 ("?", "Help"),
@@ -33,7 +33,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             &[
                 ("p", "Preview cleanup"),
                 ("x", "Clean up"),
-                ("V", "Session layout"),
+                ("v", "Classic"),
             ],
         ),
         Notifications => (
@@ -60,7 +60,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
                 ("t", "Test provider"),
                 ("Tab", "Section"),
             ],
-            &[("r", "Refresh"), ("V", "Session layout"), ("?", "Help")],
+            &[("r", "Refresh"), ("v", "Classic"), ("?", "Help")],
         ),
     };
     footer(f, app, foot, first, second);
@@ -79,11 +79,11 @@ fn general(f: &mut Frame, app: &App, area: Rect) {
         heading("Appearance", c),
         field("Theme    ←/→", &app.settings_theme_name, app),
         Line::from(vec![
-            key("Startup    v    ", c),
+            key("Startup    L    ", c),
             format!("Alert layout: {:?}", app.config.alert_layout).into(),
         ]),
         field(
-            "Session    V",
+            "Session    v",
             format!("{:?}", app.workbench_state.layout),
             app,
         ),

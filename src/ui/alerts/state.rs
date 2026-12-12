@@ -66,7 +66,7 @@ impl AlertWorkbenchState {
     /// Create a new state with empty alert list and default values.
     pub fn new() -> Self {
         Self {
-            layout: AlertLayout::Classic,
+            layout: AlertLayout::default(),
             return_layout: AlertLayout::Workbench,
             compact: false,
             alerts: Vec::new(),

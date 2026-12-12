@@ -123,6 +123,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             ratatui::text::Line::from("Global Keys:"),
             ratatui::text::Line::from("  1-9,0      Switch screens (Dashboard, Feeds, Alerts, Articles, Indicators, Enrichment, Keywords, Tags, Logs, Settings)"),
             ratatui::text::Line::from("  q          Quit"),
+            ratatui::text::Line::from("  v          Switch to Workbench for this session"),
             ratatui::text::Line::from("  /          Filter current list"),
             ratatui::text::Line::from("  gg / G     Jump to top / bottom"),
             ratatui::text::Line::from("  Ctrl+d/u   Half-page down / up"),

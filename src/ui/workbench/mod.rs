@@ -125,11 +125,12 @@ pub(super) fn shell(
 pub(super) type Hint = (&'static str, &'static str);
 
 pub(super) fn footer(f: &mut Frame, app: &App, area: Rect, first: &[Hint], second: &[Hint]) {
+    let gap = if area.width < 84 { "  " } else { "   " };
     let hints = |items: &[Hint]| {
         Line::from(
             items
                 .iter()
-                .flat_map(|&(k, a)| [key(k, accent(app)), Span::raw(format!(" {a}   "))])
+                .flat_map(|&(k, a)| [key(k, accent(app)), Span::raw(format!(" {a}{gap}"))])
                 .collect::<Vec<_>>(),
         )
     };
@@ -154,14 +155,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     use KeyCode::*;
-    if app.screen == Screen::Alerts {
-        return false;
-    }
-    if matches!(key.code, Char('v' | 'V'))
-        && !(app.screen == Screen::Settings
-            && app.settings_tab == SettingsTab::General
-            && key.code == Char('v'))
-    {
+    if matches!(key.code, Char('v' | 'V')) {
         let layout = if app.workbench_state.layout == AlertLayout::Classic {
             AlertLayout::Workbench
         } else {
@@ -172,7 +166,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         app.preview = Preview::default();
         return true;
     }
-    if app.workbench_state.layout == AlertLayout::Classic {
+    if app.screen == Screen::Alerts || app.workbench_state.layout == AlertLayout::Classic {
         return false;
     }
     if app.screen == Screen::Dashboard {
@@ -322,8 +316,8 @@ pub fn draw_help(f: &mut Frame, app: &App) {
         Line::raw("j/k or ↑/↓    Move selection or scroll expanded details"),
         Line::raw("Tab           Expand details, change focus or switch Settings tab"),
         Line::raw("/             Filter list     : or Ctrl+P   Commands"),
-        Line::raw("V             Switch layouts for this session"),
-        Line::raw("0 → General   v selects the startup layout, s saves settings"),
+        Line::raw("v             Switch Workbench / Classic for this session"),
+        Line::raw("0 → General   L selects the startup layout, s saves settings"),
         Line::raw("Esc           Back            q   Quit"),
         Line::default(),
         heading("? or Esc to close", accent(app)),

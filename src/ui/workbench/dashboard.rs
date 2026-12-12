@@ -66,7 +66,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             ("j/k", "Move"),
             ("Enter", "Open alert"),
             ("r", "Refresh"),
-            ("v", "Layout"),
+            ("v", "Classic"),
             ("?", "Help"),
         ],
         &[
