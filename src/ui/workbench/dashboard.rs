@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     theme::criticality_color,
-    types::{Criticality, NotificationType},
+    types::Criticality,
     ui::list::{motion_from_key, move_selection},
 };
 use ratatui::layout::Constraint::Fill;
@@ -18,28 +18,12 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     if key.code != KeyCode::Enter {
         return false;
     }
-    let Some(item) = app.dashboard_recent_alerts.get(app.dashboard_selected) else {
-        return true;
-    };
-    let id = item.alert.id;
-    app.switch_screen(Screen::Alerts);
-    let Some(index) = app.alerts_list.iter().position(|a| a.alert.id == id) else {
-        app.go_back();
-        app.set_notification(
-            "Alert outside the current list. Check filters in Alerts (3).".into(),
-            NotificationType::Warning,
-        );
-        return true;
-    };
-    let state = &mut app.workbench_state;
-    state.selected_alert_index = index;
-    state.reset_scroll();
-    state.reset_ioc_selection();
-    state.focused_pane = crate::ui::alerts::state::AlertPane::List;
-    if state.layout == AlertLayout::Workbench && state.compact {
-        state.toggle_reader();
+    if app.show_selected_alert() {
+        let state = &mut app.workbench_state;
+        if state.layout == AlertLayout::Workbench && state.compact {
+            state.toggle_reader();
+        }
     }
-    app.refresh_workbench_bundle();
     true
 }
 

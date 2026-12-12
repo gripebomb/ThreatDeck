@@ -169,6 +169,73 @@ fn dashboard_scrolls_through_recent_alerts_and_handles_empty_data() {
 }
 
 #[test]
+fn dashboard_palette_uses_the_highlighted_alert_for_read_export_and_open() {
+    let mut app = app();
+    let previous = app.workbench_state.selected_alert_id().unwrap();
+    press(&mut app, Char('j'));
+    let selected = app.dashboard_recent_alerts[app.dashboard_selected].alert.id;
+    assert_ne!(previous, selected);
+    for id in [selected, previous] {
+        app.db.mark_alert_read(id, false).unwrap();
+    }
+    command(&mut app, "alert mark read");
+    assert!(app.db.get_alert(selected).unwrap().unwrap().read);
+    assert!(!app.db.get_alert(previous).unwrap().unwrap().read);
+    command(&mut app, "alert mark unread");
+    assert!(!app.db.get_alert(selected).unwrap().unwrap().read);
+    let dir = std::env::temp_dir().join(format!(
+        "td-dashboard-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    app.paths.data_dir = dir.clone();
+    command(&mut app, "alert export selected markdown");
+    let report = std::fs::read_dir(dir.join("exports"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(report
+        .file_name()
+        .to_string_lossy()
+        .starts_with(&format!("alert-{selected}-")));
+    std::fs::remove_file(report.path()).unwrap();
+    std::fs::remove_dir(dir.join("exports")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    command(&mut app, "alert open selected");
+    assert_eq!(app.screen, Screen::Alerts);
+    assert_eq!(app.workbench_state.layout, AlertLayout::Reader);
+    assert_eq!(app.workbench_bundle.as_ref().unwrap().detail.id, selected);
+}
+
+fn command(app: &mut App, name: &str) {
+    press(app, Char(':'));
+    for c in name.chars() {
+        press(app, Char(c));
+    }
+    assert_eq!(
+        app.command_palette
+            .state
+            .selected_command()
+            .unwrap()
+            .canonical,
+        name
+    );
+    press(app, Enter);
+}
+
+#[test]
+fn dashboard_palette_does_not_fall_back_to_an_unrelated_filtered_alert() {
+    let mut app = app();
+    app.alerts_filter = "no such alert in the queue".into();
+    app.refresh_alerts();
+    assert!(app.alerts_list.is_empty());
+    command(&mut app, "alert open selected");
+    assert_eq!(app.screen, Screen::Dashboard);
+    assert!(app.notification.as_ref().unwrap().0.contains("filters"));
+}
+
+#[test]
 fn dashboard_opens_selected_alert_and_respects_terminal_size() {
     for (w, h, layout) in [
         (80, 24, AlertLayout::Reader),

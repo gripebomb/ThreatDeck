@@ -639,7 +639,7 @@ impl App {
         ui::command_palette::registry::CommandContext {
             current_screen: self.screen,
             has_selected_feed: self.feeds_list.get(self.feeds_selected).is_some(),
-            has_selected_alert: self.workbench_state.selected_alert_id().is_some(),
+            has_selected_alert: self.selected_alert_id().is_some(),
             has_selected_keyword: self.keywords_list.get(self.keywords_selected).is_some(),
             has_selected_notification: self
                 .settings_notifications
@@ -807,8 +807,8 @@ impl App {
                 );
             }
             AppAction::AlertOpenSelected => {
-                if self.screen != Screen::Alerts {
-                    self.switch_screen(Screen::Alerts);
+                if !self.show_selected_alert() {
+                    return;
                 }
                 let state = &mut self.workbench_state;
                 if state.layout == crate::config::AlertLayout::Classic {
@@ -817,37 +817,26 @@ impl App {
                     state.set_layout(crate::config::AlertLayout::Reader);
                 }
             }
-            AppAction::AlertMarkSelectedRead => {
-                if let Some(a) = self.alerts_list.get(self.alerts_selected) {
-                    let _ = self.db.mark_alert_read(a.alert.id, true);
-                    self.refresh_alerts();
-                    self.refresh_dashboard();
+            AppAction::AlertMarkSelectedRead | AppAction::AlertMarkSelectedUnread => {
+                let Some(id) = self.selected_alert_id() else {
+                    self.set_notification("No alert selected".into(), NotificationType::Warning);
+                    return;
+                };
+                let read = matches!(action, AppAction::AlertMarkSelectedRead);
+                if let Err(err) = self.db.mark_alert_read(id, read) {
                     self.set_notification(
-                        "Alert marked as read".to_string(),
-                        crate::types::NotificationType::Success,
+                        format!("Read status unchanged: {err}"),
+                        NotificationType::Error,
                     );
-                } else {
-                    self.set_notification(
-                        "No alert selected".to_string(),
-                        crate::types::NotificationType::Warning,
-                    );
+                    return;
                 }
-            }
-            AppAction::AlertMarkSelectedUnread => {
-                if let Some(a) = self.alerts_list.get(self.alerts_selected) {
-                    let _ = self.db.mark_alert_read(a.alert.id, false);
-                    self.refresh_alerts();
-                    self.refresh_dashboard();
-                    self.set_notification(
-                        "Alert marked as unread".to_string(),
-                        crate::types::NotificationType::Success,
-                    );
-                } else {
-                    self.set_notification(
-                        "No alert selected".to_string(),
-                        crate::types::NotificationType::Warning,
-                    );
-                }
+                self.refresh_alerts();
+                self.refresh_dashboard();
+                let state = if read { "read" } else { "unread" };
+                self.set_notification(
+                    format!("Alert marked as {state}"),
+                    NotificationType::Success,
+                );
             }
             AppAction::AlertMarkVisibleRead => {
                 let _ = self.db.mark_all_alerts_read(true);
@@ -1613,16 +1602,57 @@ impl App {
         );
     }
 
+    /// A Workbench Dashboard row and the filtered Alerts list have independent selections.
+    fn selected_alert_id(&self) -> Option<i64> {
+        if self.screen == Screen::Dashboard
+            && self.workbench_state.layout != crate::config::AlertLayout::Classic
+        {
+            self.dashboard_recent_alerts
+                .get(self.dashboard_selected)
+                .map(|row| row.alert.id)
+        } else {
+            self.workbench_state.selected_alert_id()
+        }
+    }
+
+    /// Resolve the ID before switching screens, then locate that same alert after refresh.
+    pub(crate) fn show_selected_alert(&mut self) -> bool {
+        let Some(id) = self.selected_alert_id() else {
+            self.set_notification("No alert selected".into(), NotificationType::Warning);
+            return false;
+        };
+        if self.screen == Screen::Alerts {
+            return true;
+        }
+        let previous = self.prev_screen;
+        self.switch_screen(Screen::Alerts);
+        let Some(index) = self.alerts_list.iter().position(|a| a.alert.id == id) else {
+            self.go_back();
+            self.prev_screen = previous;
+            self.set_notification(
+                "Alert outside the current list. Check filters in Alerts (3).".into(),
+                NotificationType::Warning,
+            );
+            return false;
+        };
+        let state = &mut self.workbench_state;
+        state.selected_alert_index = index;
+        state.reset_scroll();
+        state.reset_ioc_selection();
+        state.focused_pane = AlertPane::List;
+        self.refresh_workbench_bundle();
+        true
+    }
+
     /// Export the selected alert as a Markdown report.
     pub fn export_selected_alert_markdown(&mut self) {
-        let Some(alert) = self.alerts_list.get(self.alerts_selected) else {
+        let Some(alert_id) = self.selected_alert_id() else {
             self.set_notification(
                 "No alert selected".to_string(),
                 crate::types::NotificationType::Warning,
             );
             return;
         };
-        let alert_id = alert.alert.id;
         let report_service = crate::report::ReportService::new();
         let options = threatdeck_report::ReportExportOptions {
             report_type: threatdeck_report::ReportType::Alert,
