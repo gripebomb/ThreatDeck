@@ -1694,52 +1694,20 @@ impl App {
     // ── Shared triage actions ───────────────────────────────────────────────
     // Called from both keyboard handler (events.rs) and command palette.
 
-    /// Acknowledge the selected alert.
     pub fn triage_acknowledge(&mut self) {
-        self.triage_set_status(
-            AlertStatus::Acknowledged,
-            "Alert acknowledged",
-            NotificationType::Success,
-        );
+        self.triage_set_status(AlertStatus::Acknowledged);
     }
 
-    /// Start investigating the selected alert.
     pub fn triage_investigate(&mut self) {
-        self.triage_set_status(
-            AlertStatus::Investigating,
-            "Investigation started",
-            NotificationType::Success,
-        );
+        self.triage_set_status(AlertStatus::Investigating);
     }
 
-    /// Escalate the selected alert.
     pub fn triage_escalate(&mut self) {
-        self.triage_set_status(
-            AlertStatus::Escalated,
-            "Alert escalated",
-            NotificationType::Warning,
-        );
+        self.triage_set_status(AlertStatus::Escalated);
     }
 
-    /// Close the selected alert (requires a disposition).
     pub fn triage_close(&mut self) {
-        self.alerts_selected = self.workbench_state.selected_alert_index;
-        let Some(a) = self.alerts_list.get(self.alerts_selected) else {
-            self.set_notification("No alert selected".into(), NotificationType::Warning);
-            return;
-        };
-        if !a.alert.can_close() {
-            self.set_notification(
-                "Select disposition before closing (T)".into(),
-                NotificationType::Warning,
-            );
-            return;
-        }
-        let result = self
-            .db
-            .close_alert(a.alert.id, a.alert.disposition, None)
-            .and_then(|()| self.db.mark_alert_read(a.alert.id, true));
-        self.finish_triage_mutation(result, "Alert closed".into(), NotificationType::Success);
+        self.triage_set_status(AlertStatus::Closed);
     }
 
     /// Reopen the selected alert.
@@ -1781,18 +1749,48 @@ impl App {
         self.workbench_state.context_scroll = 0;
     }
 
-    /// Private helper: update alert status, mark read, refresh, notify.
-    fn triage_set_status(&mut self, status: AlertStatus, msg: &str, ntype: NotificationType) {
-        self.alerts_selected = self.workbench_state.selected_alert_index;
-        let Some(a) = self.alerts_list.get(self.alerts_selected) else {
+    /// The picker, shortcuts and palette share the same lifecycle and audit events.
+    pub(crate) fn triage_set_status(&mut self, status: AlertStatus) {
+        let Some(id) = self.workbench_state.selected_alert_id() else {
             self.set_notification("No alert selected".into(), NotificationType::Warning);
             return;
         };
-        let result = self
-            .db
-            .update_alert_status(a.alert.id, status, None)
-            .and_then(|()| self.db.mark_alert_read(a.alert.id, true));
-        self.finish_triage_mutation(result, msg.into(), ntype);
+        let (msg, kind) = match status {
+            AlertStatus::New => ("Status: New", NotificationType::Success),
+            AlertStatus::Acknowledged => ("Alert acknowledged", NotificationType::Success),
+            AlertStatus::Investigating => ("Investigation started", NotificationType::Success),
+            AlertStatus::Escalated => ("Alert escalated", NotificationType::Warning),
+            AlertStatus::Closed => ("Alert closed", NotificationType::Success),
+        };
+        let result = self.db.with_immediate_transaction(|| {
+            let alert = self
+                .db
+                .get_alert(id)?
+                .ok_or_else(|| anyhow::anyhow!("Alert no longer exists"))?;
+            if status == AlertStatus::Closed {
+                if !alert.is_open() {
+                    return Ok(Some("Alert is already closed"));
+                }
+                if !alert.can_close() {
+                    return Ok(Some("Select disposition before closing (T)"));
+                }
+                self.db.close_alert(id, alert.disposition, None)?;
+            } else {
+                // Reopening clears closure metadata and lands on Acknowledged.
+                if !alert.is_open() {
+                    self.db.reopen_alert(id, None)?;
+                }
+                if alert.is_open() || status != AlertStatus::Acknowledged {
+                    self.db.update_alert_status(id, status, None)?;
+                }
+            }
+            self.db.mark_alert_read(id, true)?;
+            Ok(None)
+        });
+        match result {
+            Ok(Some(warning)) => self.set_notification(warning.into(), NotificationType::Warning),
+            result => self.finish_triage_mutation(result.map(|_| ()), msg.into(), kind),
+        }
     }
 
     /// Refresh triage views and report the storage result honestly.

@@ -494,16 +494,7 @@ fn handle_enum_select_key(app: &mut App, key: KeyEvent) {
                             crate::types::AlertStatus::Closed,
                         ];
                         if let Some(&status) = statuses.get(idx) {
-                            let note = Some(&*format!("Set to {:?}", status));
-                            let result = app
-                                .db
-                                .update_alert_status(alert_id, status, note)
-                                .and_then(|()| app.db.mark_alert_read(alert_id, true));
-                            app.finish_triage_mutation(
-                                result,
-                                format!("Status: {:?}", status),
-                                crate::types::NotificationType::Success,
-                            );
+                            app.triage_set_status(status);
                         }
                     }
                     crate::types::TriageEnumTarget::Disposition => {
@@ -858,6 +849,70 @@ mod tests {
         assert_eq!(app.workbench_state.selected_alert_id(), Some(selected));
         assert_eq!(app.alerts_list[app.alerts_selected].alert.id, selected);
         assert_eq!(app.workbench_bundle.as_ref().unwrap().detail.id, selected);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn status_picker_enforces_closure_and_records_reopening() {
+        use crate::types::{AlertDisposition, AlertStatus};
+        use KeyCode::Char;
+        let path = temp_db_path("picker_lifecycle");
+        let mut app = setup_app_with_alerts(1, &path);
+        let id = app.workbench_state.selected_alert_id().unwrap();
+        let before = app.db.get_alert(id).unwrap().unwrap();
+        let events = app.db.list_alert_triage_events(id).unwrap().len();
+        for key in ['s', '5'] {
+            press(&mut app, Char(key));
+        }
+        let unchanged = app.db.get_alert(id).unwrap().unwrap();
+        assert_eq!(unchanged.status, before.status);
+        assert_eq!(unchanged.read, before.read);
+        assert_eq!(app.db.list_alert_triage_events(id).unwrap().len(), events);
+        assert!(app.notification.as_ref().unwrap().0.contains("disposition"));
+        assert_eq!(app.workbench_state.selected_alert_id(), Some(id));
+
+        for key in ['T', '3', 's', '5'] {
+            press(&mut app, Char(key));
+        }
+        let closed = app.db.get_alert(id).unwrap().unwrap();
+        assert_eq!(closed.status, AlertStatus::Closed);
+        assert_eq!(closed.disposition, AlertDisposition::FalsePositive);
+        assert!(closed.closed_at.is_some() && closed.read);
+        assert!(app.alerts_list.is_empty());
+        assert!(app
+            .db
+            .list_alert_triage_events(id)
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "closed"));
+
+        for key in ['h', 's', '2'] {
+            press(&mut app, Char(key));
+        }
+        let reopened = app.db.get_alert(id).unwrap().unwrap();
+        assert_eq!(reopened.status, AlertStatus::Acknowledged);
+        assert!(reopened.closed_at.is_none());
+        assert_eq!(
+            app.db
+                .list_alert_triage_events(id)
+                .unwrap()
+                .last()
+                .unwrap()
+                .event_type,
+            "reopened"
+        );
+
+        app.db
+            .close_alert(id, AlertDisposition::Benign, Some("reviewed"))
+            .unwrap();
+        app.refresh_alerts();
+        for key in ['s', '3'] {
+            press(&mut app, Char(key));
+        }
+        let investigating = app.db.get_alert(id).unwrap().unwrap();
+        assert_eq!(investigating.status, AlertStatus::Investigating);
+        assert!(investigating.closed_at.is_none() && investigating.closed_reason.is_none());
+        assert!(investigating.investigating_at.is_some());
         let _ = std::fs::remove_file(path);
     }
 
