@@ -1778,11 +1778,10 @@ mod tests {
         for (key, field) in [('1', "Min Criticality"), ('2', "Match Mode")] {
             press(&mut app, KeyCode::Char(key));
             terminal.draw(|f| draw_notif_form(f, &app)).unwrap();
-            let rows: Vec<String> = terminal
-                .backend()
-                .buffer()
+            let buffer = terminal.backend().buffer();
+            let rows: Vec<String> = buffer
                 .content()
-                .chunks_exact(80)
+                .chunks_exact(usize::from(buffer.area.width))
                 .map(|row| row.iter().map(|cell| cell.symbol()).collect())
                 .collect();
             let header = rows
