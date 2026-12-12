@@ -389,6 +389,27 @@ fn populated_indicator_job_and_log_previews_show_local_details() {
 }
 
 #[test]
+fn enrichment_masks_literal_keys_in_both_layouts() {
+    let mut app = app();
+    for key in [Char('0'), Tab, Tab] {
+        press(&mut app, key);
+    }
+    for layout in [AlertLayout::Workbench, AlertLayout::Classic] {
+        app.workbench_state.set_layout(layout);
+        app.settings_enrichment_providers[0].secret_ref = Some("dummy-key-not-for-display".into());
+        let view = screen(&mut app, 168, 34);
+        assert!(!view.contains("dummy-key"));
+        assert!(view.contains("[masked]"));
+        assert_eq!(
+            app.settings_enrichment_providers[0].secret_ref.as_deref(),
+            Some("dummy-key-not-for-display")
+        );
+        app.settings_enrichment_providers[0].secret_ref = Some("env:TEST_KEY".into());
+        assert!(screen(&mut app, 168, 34).contains("env:TEST_KEY"));
+    }
+}
+
+#[test]
 fn keyword_test_uses_selected_rule_without_changing_it() {
     let mut app = app();
     press(&mut app, Char('7'));

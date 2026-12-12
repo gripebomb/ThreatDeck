@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     feed::diagnostics::redact_diagnostic_text,
-    ui::{indicators::indicator_type_label, settings::delivery_status_color},
+    ui::{
+        indicators::indicator_type_label,
+        settings::{delivery_status_color, secret_ref_label},
+    },
 };
 use SettingsTab::*;
 
@@ -208,7 +211,7 @@ fn providers(f: &mut Frame, app: &mut App, area: Rect) {
         ),
         field(
             "Secret ref",
-            provider.secret_ref.as_deref().unwrap_or("None"),
+            secret_ref_label(provider.secret_ref.as_deref()),
             app,
         ),
         Line::default(),

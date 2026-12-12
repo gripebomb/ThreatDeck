@@ -372,6 +372,19 @@ fn draw_notification_deliveries(f: &mut Frame, app: &mut App, area: ratatui::lay
     f.render_widget(table, area);
 }
 
+/// URLHaus accepts either an environment reference or a literal key here.
+pub(super) fn secret_ref_label(secret: Option<&str>) -> &str {
+    let Some(value) = secret.filter(|s| !s.trim().is_empty()) else {
+        return "None";
+    };
+    if let Some(name) = value.strip_prefix("env:") {
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return value;
+        }
+    }
+    "[masked]"
+}
+
 fn draw_enrichment(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
     let header = Row::new(vec![
         "Provider",
@@ -411,7 +424,7 @@ fn draw_enrichment(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
                     .unwrap_or_else(|| "-".to_string()),
             ),
             Cell::from(truncate_chars(&supports, 36)),
-            Cell::from(provider.secret_ref.as_deref().unwrap_or("-")),
+            Cell::from(secret_ref_label(provider.secret_ref.as_deref())),
         ])
         .style(Style::default().fg(app.theme.fg))
     });
