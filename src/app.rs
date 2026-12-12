@@ -65,6 +65,7 @@ pub struct App {
     pub dashboard_trend: Vec<(String, i64)>,
     pub preview: ui::workbench::Preview,
     pub dashboard_stats: Stats,
+    pub dashboard_health_percent: i64,
     pub dashboard_recent_alerts: Vec<AlertWithMeta>,
     pub dashboard_criticality_data: Vec<(Criticality, i64)>,
     pub dashboard_status_counts: std::collections::HashMap<String, i64>,
@@ -209,6 +210,7 @@ impl App {
             dashboard_trend: Vec::new(),
             preview: Default::default(),
             dashboard_stats: Stats::default(),
+            dashboard_health_percent: 100,
             dashboard_recent_alerts: Vec::new(),
             dashboard_criticality_data: Vec::new(),
             dashboard_status_counts: std::collections::HashMap::new(),
@@ -1485,11 +1487,14 @@ impl App {
 
     pub fn refresh_dashboard(&mut self) {
         self.dashboard_trend = self.db.get_alert_trend(7).unwrap_or_default();
+        self.dashboard_health_percent =
+            (self.db.get_feed_health_ratio().unwrap_or(1.0) * 100.0) as i64;
         if let Ok(stats) = self.db.get_stats() {
             self.dashboard_stats = stats;
         }
         let filter = AlertFilter {
-            limit: Some(5),
+            // Workbench shows one alert per row and scrolls on smaller terminals.
+            limit: Some(50),
             ..AlertFilter::default()
         };
         if let Ok(alerts) = self.db.list_alerts(&filter) {

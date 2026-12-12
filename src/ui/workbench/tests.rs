@@ -52,6 +52,102 @@ fn workbench_follows_all_ten_tabs_and_settings_sections() {
 }
 
 #[test]
+fn dashboard_keeps_summary_above_dense_rows_and_seven_days_below() {
+    let mut app = app();
+    press(&mut app, Char('v'));
+    app.dashboard_stats.total_feeds = 95;
+    app.dashboard_stats.healthy_feeds = 59;
+    app.dashboard_stats.total_alerts = 27770;
+    app.dashboard_stats.total_keywords = 27;
+    app.dashboard_health_percent = 64;
+    for (status, count) in [
+        ("New", 27764),
+        ("Investigating", 4),
+        ("Escalated", 2),
+        ("Closed", 0),
+    ] {
+        app.dashboard_status_counts.insert(status.into(), count);
+    }
+    for (i, item) in app.dashboard_recent_alerts.iter_mut().enumerate() {
+        item.alert.title = Some(format!("Sample {i}"));
+    }
+    let today = chrono::Utc::now().date_naive();
+    app.dashboard_trend = vec![
+        ((today - chrono::Duration::days(7)).to_string(), 99999),
+        ((today - chrono::Duration::days(6)).to_string(), 31),
+        (today.to_string(), 12345),
+    ];
+    for (w, h) in [(80, 24), (120, 34), (248, 50)] {
+        let view = screen(&mut app, w, h);
+        let lines = view.lines().collect::<Vec<_>>();
+        let top = lines
+            .iter()
+            .position(|l| l.contains("Keywords") && l.contains("Health"))
+            .unwrap();
+        for section in ["Feeds", "Alerts", "Keywords", "Health"] {
+            assert!(lines[top].contains(section), "{view}");
+        }
+        let values: Vec<_> = lines[top + 1]
+            .split('│')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(values, ["95", "27770", "27", "64"], "{view}");
+        assert!(lines[top + 2].contains("59 healthy"), "{view}");
+        assert!(
+            lines[top + 2].contains("27764 new / 4 inv / 2 esc / 0 closed"),
+            "{view}"
+        );
+        let middle = lines
+            .iter()
+            .position(|l| l.contains("Recent alerts"))
+            .unwrap();
+        assert_eq!(middle, top + 4);
+        for i in 0..5 {
+            assert!(
+                lines[middle + 1 + i].contains(&format!("Sample {i}")),
+                "{view}"
+            );
+        }
+        let trend = lines
+            .iter()
+            .position(|l| l.contains("7-Day Alert Trend"))
+            .unwrap();
+        assert!(trend > middle + 5);
+        for i in 0..7 {
+            let day = (today - chrono::Duration::days(6 - i)).to_string();
+            assert!(lines[trend + 1 + i as usize].contains(&day), "{view}");
+        }
+        assert!(lines[trend + 7].contains("12345"), "{view}");
+        assert!(!view.contains("99999"));
+        assert!(lines[trend + 2]
+            .trim_matches('│')
+            .trim_end()
+            .ends_with(" 0"));
+        assert!(lines[trend + 9].contains("Enter Open alert"));
+    }
+}
+
+#[test]
+fn dashboard_scrolls_through_recent_alerts_and_handles_empty_data() {
+    let mut app = app();
+    press(&mut app, Char('v'));
+    let last = app.dashboard_recent_alerts.last_mut().unwrap();
+    last.alert.title = Some("Last row".into());
+    press(&mut app, Char('G'));
+    assert!(screen(&mut app, 80, 24).contains("Last row"));
+    app.dashboard_recent_alerts.clear();
+    app.dashboard_trend.clear();
+    app.dashboard_criticality_data.clear();
+    let empty = screen(&mut app, 80, 24);
+    assert!(empty.contains("No recent alerts."));
+    assert!(empty.contains("0 alerts · UTC"));
+    assert!(!empty.contains('█'));
+    press(&mut app, Enter);
+    assert_eq!(app.screen, Screen::Dashboard);
+}
+
+#[test]
 fn dashboard_opens_selected_alert_and_respects_terminal_size() {
     for (w, h, layout) in [
         (80, 24, AlertLayout::Reader),

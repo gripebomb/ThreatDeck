@@ -64,11 +64,13 @@ pub(super) fn shell(
     right: &str,
 ) -> (Rect, Rect) {
     let area = f.area();
+    // Dashboard cards provide their own top border.
+    let rule_height = u16::from(app.screen != Screen::Dashboard);
     let [nav, _, info, rule, body, footer] = Layout::vertical([
         Length(1),
         Length(1),
         Length(1),
-        Length(1),
+        Length(rule_height),
         Min(1),
         Length(2),
     ])
