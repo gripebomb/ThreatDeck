@@ -886,6 +886,40 @@ mod tests {
     }
 
     #[test]
+    fn severity_filter_and_dashboard_follow_the_override_until_cleared() {
+        use KeyCode::Char;
+        let path = temp_db_path("severity_filter");
+        let mut app = setup_app_with_alerts(1, &path);
+        let id = app.workbench_state.selected_alert_id().unwrap();
+        for key in ['S', '4', 'c', 'c', 'c'] {
+            press(&mut app, Char(key));
+        }
+        assert_eq!(app.alerts_filter_criticality, Some(Criticality::High));
+        assert!(app.alerts_list.is_empty());
+        press(&mut app, Char('c'));
+        assert_eq!(app.alerts_filter_criticality, Some(Criticality::Critical));
+        assert_eq!(app.workbench_state.selected_alert_id(), Some(id));
+        assert_eq!(app.alerts_list[0].alert.criticality, Criticality::High);
+        assert_eq!(
+            app.workbench_state.alerts[0].criticality,
+            Criticality::Critical
+        );
+        app.refresh_dashboard();
+        assert_eq!(
+            app.dashboard_criticality_data,
+            vec![(Criticality::Critical, 1)]
+        );
+
+        app.db.update_alert_severity(id, None, None).unwrap();
+        app.refresh_alerts();
+        assert!(app.alerts_list.is_empty());
+        app.alerts_filter_criticality = Some(Criticality::High);
+        app.refresh_alerts();
+        assert_eq!(app.workbench_state.selected_alert_id(), Some(id));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn status_picker_enforces_closure_and_records_reopening() {
         use crate::types::{AlertDisposition, AlertStatus};
         use KeyCode::Char;

@@ -201,7 +201,8 @@ fn draw_recent_alerts(f: &mut Frame, app: &App, area: Rect) {
         );
     } else {
         for alert in app.dashboard_recent_alerts.iter().take(5) {
-            let color = crate::theme::criticality_color(app.theme, alert.alert.criticality);
+            let color =
+                crate::theme::criticality_color(app.theme, alert.alert.effective_severity());
             let time_str = crate::ui::utils::time_ago(alert.alert.detected_at);
             lines.push(ratatui::text::Line::from(vec![
                 ratatui::text::Span::styled("█ ", Style::default().fg(color)),

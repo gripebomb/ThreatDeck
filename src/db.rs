@@ -1318,7 +1318,11 @@ impl Db {
 
         if let Some(crit) = &filter.criticality {
             params_vec.push(Box::new(format!("{:?}", crit)));
-            conditions.push(format!("a.criticality = ?{}", params_vec.len()));
+            // Match Alert::effective_severity before applying the result limit.
+            conditions.push(format!(
+                "COALESCE(a.severity_override, a.criticality) = ?{}",
+                params_vec.len()
+            ));
         }
         if filter.unread_only {
             conditions.push("a.read = 0".to_string());
@@ -1559,7 +1563,8 @@ impl Db {
 
     pub fn get_criticality_distribution(&self) -> Result<Vec<(Criticality, i64)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT criticality, COUNT(*) FROM alerts GROUP BY criticality ORDER BY criticality",
+            "SELECT COALESCE(severity_override, criticality) AS severity, COUNT(*)
+             FROM alerts GROUP BY severity ORDER BY severity",
         )?;
         let rows = stmt.query_map([], |row| {
             let crit_str: String = row.get(0)?;

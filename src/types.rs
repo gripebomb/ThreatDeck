@@ -1094,7 +1094,7 @@ impl From<&AlertWithMeta> for AlertListItem {
         Self {
             id: item.alert.id,
             title: item.alert.title.clone().unwrap_or_default(),
-            criticality: item.alert.criticality,
+            criticality: item.alert.effective_severity(),
             status: item.alert.status,
             disposition: item.alert.disposition,
             read: item.alert.read,
