@@ -131,6 +131,8 @@ impl KeywordEngine {
     }
 
     pub fn compile_regex(pattern: &str, case_sensitive: bool) -> Result<Regex> {
+        // Older databases can contain an empty regex, which matches every boundary.
+        anyhow::ensure!(!pattern.is_empty(), "Pattern is required");
         let flags = if case_sensitive { "" } else { "(?i)" };
         let full_pattern = format!("{}{}", flags, pattern);
         Regex::new(&full_pattern).map_err(|e| anyhow::anyhow!("Invalid regex: {}", e))
@@ -249,6 +251,9 @@ mod tests {
     fn empty_pattern_returns_no_matches() {
         assert!(KeywordEngine::check_content("anything", &[keyword("", false)]).is_empty());
         assert!(KeywordEngine::check_content("anything", &[keyword("", true)]).is_empty());
+        let mut legacy = keyword("", false);
+        legacy.is_regex = true;
+        assert!(KeywordEngine::check_content("anything", &[legacy]).is_empty());
     }
 
     #[test]

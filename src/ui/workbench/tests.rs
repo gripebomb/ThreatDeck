@@ -439,6 +439,35 @@ fn enrichment_masks_literal_keys_in_both_layouts() {
 }
 
 #[test]
+fn keyword_form_rejects_blank_patterns_on_shortcut_and_enter() {
+    use crossterm::event::KeyModifiers;
+    let mut app = app();
+    let count = app.db.list_keywords(false).unwrap().len();
+    for code in [Char('7'), Char('a'), Tab, Enter, Tab, Tab, Tab, Enter] {
+        press(&mut app, code);
+    }
+    assert!(app.keywords_form.is_regex && app.keywords_form.enabled);
+    app.handle_key(KeyEvent::new(Char('s'), KeyModifiers::CONTROL));
+    assert_eq!(app.db.list_keywords(false).unwrap().len(), count);
+    assert!(app.keywords_show_form);
+    assert_eq!(app.form_focus, 0);
+    assert!(screen(&mut app, 80, 24).contains("Pattern is required"));
+
+    press(&mut app, Char(' '));
+    press(&mut app, Enter);
+    assert!(app.keywords_show_form);
+    assert_eq!(app.db.list_keywords(false).unwrap().len(), count);
+    for code in [Backspace, Char('x'), Enter] {
+        press(&mut app, code);
+    }
+    assert!(!app.keywords_show_form);
+    let keywords = app.db.list_keywords(false).unwrap();
+    assert_eq!(keywords.len(), count + 1);
+    let saved = keywords.last().unwrap();
+    assert!(saved.is_regex && saved.enabled && saved.pattern == "x");
+}
+
+#[test]
 fn keyword_tester_distinguishes_invalid_regex_from_no_match() {
     let mut app = app();
     press(&mut app, Char('7'));

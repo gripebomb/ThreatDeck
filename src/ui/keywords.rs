@@ -573,6 +573,15 @@ fn cycle_criticality(crit: &mut Criticality, forward: bool) {
 }
 
 fn submit_keyword_form(app: &mut App) {
+    if app.keywords_form.pattern.trim().is_empty() {
+        app.form_focus = 0;
+        app.input_mode = InputMode::Typing;
+        app.set_notification(
+            "Pattern is required".into(),
+            crate::types::NotificationType::Error,
+        );
+        return;
+    }
     let create = crate::db::KeywordCreate {
         pattern: app.keywords_form.pattern.clone(),
         is_regex: app.keywords_form.is_regex,
