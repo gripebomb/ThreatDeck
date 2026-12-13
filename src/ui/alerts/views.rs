@@ -230,7 +230,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     if app.filter_active
         || app.alerts_bulk_mode
         || app.triage_prompt.is_some()
-        || app.triage_history_view
+        || app.triage_history_alert_id.is_some()
     {
         first = if app.filter_active {
             vec![("Enter", "Keep filter"), ("Esc", "Clear")]

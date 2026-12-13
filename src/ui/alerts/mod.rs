@@ -39,8 +39,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             TriageAction::Input(target, text) => draw_note_input(f, app, *target, text),
         }
     }
-    if app.triage_history_view {
-        draw_history(f, app);
+    if let Some(id) = app.triage_history_alert_id {
+        draw_history(f, app, id);
     }
 }
 
@@ -145,9 +145,9 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         handle_prompt_key(app, prompt, key.code);
         return;
     }
-    if app.triage_history_view {
+    if app.triage_history_alert_id.is_some() {
         if key.code == KeyCode::Esc {
-            app.triage_history_view = false;
+            app.triage_history_alert_id = None;
         }
         return;
     }
@@ -589,10 +589,7 @@ fn draw_note_input(f: &mut Frame, app: &App, target: TriageInputTarget, text: &s
     f.render_widget(para, popup);
 }
 
-fn draw_history(f: &mut Frame, app: &App) {
-    let Some(id) = app.workbench_state.selected_alert_id() else {
-        return;
-    };
+fn draw_history(f: &mut Frame, app: &App, id: i64) {
     let area = f.area();
     let popup = ratatui::layout::Rect {
         x: area.width / 8,
@@ -1008,6 +1005,54 @@ mod tests {
     }
 
     #[test]
+    fn history_without_a_selection_never_captures_keys() {
+        use crate::types::Screen;
+        use KeyCode::*;
+        let path = temp_db_path("empty_history");
+        let mut app = setup_app_with_alerts(1, &path);
+        for key in [Char('/'), Char('z'), Enter] {
+            press(&mut app, key);
+        }
+        assert!(app.alerts_list.is_empty());
+        press(&mut app, Char('H'));
+        assert!(!screen(&mut app, 80, 24).contains("Triage History"));
+        press(&mut app, Char('/'));
+        assert!(app.filter_active);
+        press(&mut app, Enter);
+        press(&mut app, Char('H'));
+        press(&mut app, Char('2'));
+        assert_eq!(app.screen, Screen::Feeds);
+        press(&mut app, Char('3'));
+        press(&mut app, Char('H'));
+        press(&mut app, Char('q'));
+        assert!(!app.running);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn history_follows_the_original_alert_and_closes_when_the_queue_empties() {
+        use KeyCode::Char;
+        let path = temp_db_path("refresh_history");
+        let mut app = setup_app_with_alerts(1, &path);
+        press(&mut app, Char('v'));
+        let original = app.workbench_state.selected_alert_id().unwrap();
+        app.db.add_alert_note(original, "original note").unwrap();
+        press(&mut app, Char('H'));
+        insert_and_auto_refresh(&mut app, 'h');
+        assert_eq!(app.alerts_selected, 1);
+        assert!(screen(&mut app, 120, 34).contains("original note"));
+        app.db
+            .delete_old_alerts(chrono::Utc::now() + chrono::Duration::days(1))
+            .unwrap();
+        app.refresh_alerts();
+        assert!(app.alerts_list.is_empty());
+        assert!(!screen(&mut app, 80, 24).contains("Triage History"));
+        press(&mut app, Char('/'));
+        assert!(app.filter_active);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn pending_delete_and_tag_actions_cancel_on_eviction() {
         use KeyCode::*;
         let path = temp_db_path("alert_pending_eviction");
@@ -1045,9 +1090,9 @@ mod tests {
 
         let replacement = app.alerts_list[498].alert.id;
         press(&mut app, Char('H'));
-        assert!(app.triage_history_view);
+        assert_eq!(app.triage_history_alert_id, Some(original));
         insert_and_auto_refresh(&mut app, '2');
-        assert!(!app.triage_history_view);
+        assert!(app.triage_history_alert_id.is_none());
         for key in ['A', 'I', 'E', ' ', 'C', 'O', 'R', 's', 'd', 't'] {
             press(&mut app, Char(key));
             let alert = app.db.get_alert(replacement).unwrap().unwrap();

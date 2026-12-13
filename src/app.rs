@@ -95,7 +95,7 @@ pub struct App {
     pub alerts_detail_view: bool,
     pub alerts_bulk_mode: bool,
     pub alerts_selected_bulk: HashSet<i64>,
-    pub triage_history_view: bool,
+    pub triage_history_alert_id: Option<i64>,
     pub triage_prompt: Option<TriagePrompt>,
 
     // Alert Workbench
@@ -244,7 +244,7 @@ impl App {
             alerts_detail_view: false,
             alerts_bulk_mode: false,
             alerts_selected_bulk: HashSet::new(),
-            triage_history_view: false,
+            triage_history_alert_id: None,
             triage_prompt: None,
             workbench_bundle: None,
             articles_list: Vec::new(),
@@ -549,7 +549,7 @@ impl App {
         // Alert prompts own digits and Esc, including while a note is being typed.
         if self.screen == Screen::Alerts
             && (self.triage_prompt.is_some()
-                || self.triage_history_view
+                || self.triage_history_alert_id.is_some()
                 || (self.alerts_bulk_mode && !self.workbench_state.selection_unavailable()))
         {
             ui::alerts::handle_key(self, key);
@@ -1198,8 +1198,6 @@ impl App {
             self.feeds_form_edit_id = None;
             self.input_mode = InputMode::Normal;
             self.form_focus = 0;
-        } else if self.triage_history_view {
-            self.triage_history_view = false;
         } else if self.screen == Screen::Alerts && self.alerts_detail_view {
             self.alerts_detail_view = false;
         } else if self.alerts_bulk_mode {
@@ -1588,10 +1586,16 @@ impl App {
         let items = alerts.iter().map(AlertListItem::from).collect();
         self.alerts_list = alerts;
         self.workbench_state.set_alerts(items, filter);
-        if self.workbench_state.selection_unavailable() {
-            self.triage_history_view = false;
-        }
+        self.refresh_workbench_bundle();
+    }
+
+    /// Keep the detail view and any open dialogs bound to the selected alert.
+    pub fn refresh_workbench_bundle(&mut self) {
+        self.alerts_selected = self.workbench_state.selected_alert_index;
         let current = self.workbench_state.selected_alert_id();
+        if self.triage_history_alert_id != current {
+            self.triage_history_alert_id = None;
+        }
         if matches!(self.show_confirm, Some(ConfirmDialog::DeleteAlert { id }) if Some(id) != current)
         {
             self.show_confirm = None;
@@ -1601,17 +1605,7 @@ impl App {
             self.tags_assignment_target = None;
             self.tags_assignment_mode = false;
         }
-        self.refresh_workbench_bundle();
-    }
-
-    /// Reload only the workbench bundle for the current selection,
-    /// without re-syncing the alert list. Called after selection changes.
-    pub fn refresh_workbench_bundle(&mut self) {
-        self.alerts_selected = self.workbench_state.selected_alert_index;
-        self.workbench_bundle = self
-            .workbench_state
-            .selected_alert_id()
-            .and_then(|id| self.get_alert_workbench_bundle(id));
+        self.workbench_bundle = current.and_then(|id| self.get_alert_workbench_bundle(id));
         self.workbench_state.clamp_ioc_selection(
             self.workbench_bundle
                 .as_ref()

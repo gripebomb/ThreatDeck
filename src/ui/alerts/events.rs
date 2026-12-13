@@ -140,7 +140,10 @@ pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
             return open_prompt(app, TriageAction::Picker(TriageEnumTarget::Disposition))
         }
         KeyCode::Char('H') => {
-            app.triage_history_view = true;
+            app.triage_history_alert_id = app.workbench_state.selected_alert_id();
+            if app.triage_history_alert_id.is_none() {
+                app.set_notification("No alert selected".into(), NotificationType::Warning);
+            }
             return;
         }
         KeyCode::Char('R') => {
