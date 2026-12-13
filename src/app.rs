@@ -95,16 +95,11 @@ pub struct App {
     pub alerts_bulk_mode: bool,
     pub alerts_selected_bulk: HashSet<i64>,
     pub triage_history_view: bool,
-    pub triage_enum_select_mode: bool,
-    pub triage_enum_target: Option<TriageEnumTarget>,
-    pub triage_enum_selected: usize,
-    pub triage_note_input_mode: bool,
-    pub triage_note_input: String,
+    pub triage_prompt: Option<TriagePrompt>,
 
     // Alert Workbench
     pub workbench_state: AlertWorkbenchState,
     pub workbench_bundle: Option<AlertWorkbenchBundle>,
-    pub triage_input_target: crate::types::TriageInputTarget,
 
     // Articles
     pub articles_list: Vec<FeedItemWithFeed>,
@@ -234,13 +229,8 @@ impl App {
             alerts_bulk_mode: false,
             alerts_selected_bulk: HashSet::new(),
             triage_history_view: false,
-            triage_enum_select_mode: false,
-            triage_enum_target: None,
-            triage_enum_selected: 0,
-            triage_note_input_mode: false,
-            triage_note_input: String::new(),
+            triage_prompt: None,
             workbench_bundle: None,
-            triage_input_target: crate::types::TriageInputTarget::default(),
             articles_list: Vec::new(),
             articles_selected: 0,
             articles_filter: String::new(),
@@ -538,10 +528,7 @@ impl App {
 
         // Alert prompts own digits and Esc, including while a note is being typed.
         if self.screen == Screen::Alerts
-            && (self.triage_note_input_mode
-                || self.triage_enum_select_mode
-                || self.triage_history_view
-                || self.alerts_bulk_mode)
+            && (self.triage_prompt.is_some() || self.triage_history_view || self.alerts_bulk_mode)
         {
             ui::alerts::handle_key(self, key);
             return;
@@ -1143,7 +1130,7 @@ impl App {
             Screen::Keywords => self.keywords_show_form,
             Screen::Tags => self.tags_show_form,
             Screen::Settings => self.settings_notif_form,
-            Screen::Alerts => self.triage_note_input_mode,
+            Screen::Alerts => self.triage_prompt.is_some(),
             _ => false,
         }
     }
@@ -1168,15 +1155,6 @@ impl App {
             self.form_focus = 0;
         } else if self.triage_history_view {
             self.triage_history_view = false;
-        } else if self.triage_enum_select_mode {
-            self.triage_enum_select_mode = false;
-            self.triage_enum_target = None;
-            self.triage_enum_selected = 0;
-        } else if self.triage_note_input_mode {
-            self.triage_note_input_mode = false;
-            self.triage_note_input.clear();
-            self.triage_input_target = crate::types::TriageInputTarget::default();
-            self.input_mode = InputMode::Normal;
         } else if self.screen == Screen::Alerts && self.alerts_detail_view {
             self.alerts_detail_view = false;
         } else if self.alerts_bulk_mode {
@@ -1772,12 +1750,16 @@ impl App {
         self.workbench_state.context_scroll = 0;
     }
 
-    /// The picker, shortcuts and palette share the same lifecycle and audit events.
-    pub(crate) fn triage_set_status(&mut self, status: AlertStatus) {
+    fn triage_set_status(&mut self, status: AlertStatus) {
         let Some(id) = self.workbench_state.selected_alert_id() else {
             self.set_notification("No alert selected".into(), NotificationType::Warning);
             return;
         };
+        self.set_alert_status(id, status);
+    }
+
+    /// The picker, shortcuts and palette share the same lifecycle and audit events.
+    pub(crate) fn set_alert_status(&mut self, id: i64, status: AlertStatus) {
         let (msg, kind) = match status {
             AlertStatus::New => ("Status: New", NotificationType::Success),
             AlertStatus::Acknowledged => ("Alert acknowledged", NotificationType::Success),

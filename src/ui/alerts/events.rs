@@ -10,7 +10,9 @@
 
 use crate::app::App;
 use crate::config::AlertLayout;
-use crate::types::{Criticality, NotificationType, TriageEnumTarget};
+use crate::types::{
+    Criticality, NotificationType, TriageAction, TriageEnumTarget, TriageInputTarget, TriagePrompt,
+};
 use crate::ui::alerts::state::{AlertContextTab, AlertPane};
 use crate::ui::list::{motion_from_key, move_selection};
 use crossterm::event::{KeyCode, KeyEvent};
@@ -115,33 +117,25 @@ pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
             return;
         }
         KeyCode::Char('N') => {
-            app.triage_note_input_mode = true;
-            app.triage_note_input.clear();
-            app.triage_input_target = crate::types::TriageInputTarget::Note;
-            app.input_mode = crate::app::InputMode::Typing;
-            return;
+            return open_prompt(
+                app,
+                TriageAction::Input(TriageInputTarget::Note, String::new()),
+            )
         }
         KeyCode::Char('M') => {
-            app.triage_note_input_mode = true;
-            app.triage_note_input.clear();
-            app.triage_input_target = crate::types::TriageInputTarget::Owner;
-            app.input_mode = crate::app::InputMode::Typing;
-            return;
+            return open_prompt(
+                app,
+                TriageAction::Input(TriageInputTarget::Owner, String::new()),
+            )
         }
         KeyCode::Char('s') => {
-            app.triage_enum_select_mode = true;
-            app.triage_enum_target = Some(TriageEnumTarget::Status);
-            return;
+            return open_prompt(app, TriageAction::Picker(TriageEnumTarget::Status))
         }
         KeyCode::Char('S') => {
-            app.triage_enum_select_mode = true;
-            app.triage_enum_target = Some(TriageEnumTarget::Severity);
-            return;
+            return open_prompt(app, TriageAction::Picker(TriageEnumTarget::Severity))
         }
         KeyCode::Char('T') => {
-            app.triage_enum_select_mode = true;
-            app.triage_enum_target = Some(TriageEnumTarget::Disposition);
-            return;
+            return open_prompt(app, TriageAction::Picker(TriageEnumTarget::Disposition))
         }
         KeyCode::Char('H') => {
             app.triage_history_view = true;
@@ -224,6 +218,14 @@ pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
         AlertPane::Details => handle_scroll_pane_key(app, key),
         AlertPane::Context => handle_context_pane_key(app, key),
     }
+}
+
+fn open_prompt(app: &mut App, action: TriageAction) {
+    let Some(alert_id) = app.workbench_state.selected_alert_id() else {
+        app.set_notification("No alert selected".into(), NotificationType::Warning);
+        return;
+    };
+    app.triage_prompt = Some(TriagePrompt { alert_id, action });
 }
 
 /// Handle keys when the alert list pane is focused.

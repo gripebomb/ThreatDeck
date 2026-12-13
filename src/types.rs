@@ -998,11 +998,21 @@ pub enum TriageEnumTarget {
     Severity,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriageInputTarget {
-    #[default]
     Note,
     Owner,
+}
+
+/// A pending edit belongs to the alert that was selected when it opened.
+pub struct TriagePrompt {
+    pub alert_id: i64,
+    pub action: TriageAction,
+}
+
+pub enum TriageAction {
+    Picker(TriageEnumTarget),
+    Input(TriageInputTarget, String),
 }
 
 // ── Alert Workbench View Models ─────────────────────────────────────────────

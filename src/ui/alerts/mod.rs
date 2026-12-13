@@ -9,6 +9,7 @@ mod views;
 pub use views::draw_help;
 
 use crate::app::App;
+use crate::types::{TriageAction, TriageEnumTarget, TriageInputTarget, TriagePrompt};
 use crate::ui::list::{criticality_label, motion_from_key, move_selection};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -32,11 +33,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.alerts_detail_view {
         draw_detail(f, app);
     }
-    if app.triage_enum_select_mode {
-        draw_enum_selector(f, app);
-    }
-    if app.triage_note_input_mode {
-        draw_note_input(f, app);
+    if let Some(prompt) = &app.triage_prompt {
+        match &prompt.action {
+            TriageAction::Picker(target) => draw_enum_selector(f, app, *target),
+            TriageAction::Input(target, text) => draw_note_input(f, app, *target, text),
+        }
     }
     if app.triage_history_view {
         draw_history(f, app);
@@ -113,14 +114,13 @@ fn draw_classic(f: &mut Frame, app: &mut App) {
         "-- FILTER -- Type search | [Enter] Keep | [Esc] Clear"
     } else if app.alerts_bulk_mode {
         "-- BULK -- [Space] Select  [a] All  [d] Delete selected  [Esc] Cancel"
-    } else if app.triage_enum_select_mode {
-        "-- SELECT -- [1-9] Pick option  [0/Esc] Cancel"
-    } else if app.triage_note_input_mode {
-        match app.triage_input_target {
-            crate::types::TriageInputTarget::Note => {
+    } else if let Some(prompt) = &app.triage_prompt {
+        match prompt.action {
+            TriageAction::Picker(_) => "-- SELECT -- [1-9] Pick option  [0/Esc] Cancel",
+            TriageAction::Input(TriageInputTarget::Note, _) => {
                 "-- NOTE -- Type note | [Enter] Save | [Esc] Cancel"
             }
-            crate::types::TriageInputTarget::Owner => {
+            TriageAction::Input(TriageInputTarget::Owner, _) => {
                 "-- OWNER -- Type analyst name | [Enter] Save | [Esc] Cancel"
             }
         }
@@ -132,12 +132,8 @@ fn draw_classic(f: &mut Frame, app: &mut App) {
 }
 
 pub fn handle_key(app: &mut App, key: KeyEvent) {
-    if app.triage_enum_select_mode {
-        handle_enum_select_key(app, key);
-        return;
-    }
-    if app.triage_note_input_mode {
-        handle_note_input_key(app, key);
+    if let Some(prompt) = app.triage_prompt.take() {
+        handle_prompt_key(app, prompt, key.code);
         return;
     }
     if app.triage_history_view {
@@ -398,7 +394,7 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
     }
 }
 
-fn draw_enum_selector(f: &mut Frame, app: &App) {
+fn draw_enum_selector(f: &mut Frame, app: &App, target: TriageEnumTarget) {
     let area = f.area();
     let popup = ratatui::layout::Rect {
         x: area.width / 3,
@@ -408,17 +404,14 @@ fn draw_enum_selector(f: &mut Frame, app: &App) {
     };
     f.render_widget(Clear, popup);
 
-    let target = app
-        .triage_enum_target
-        .unwrap_or(crate::types::TriageEnumTarget::Status);
     let title = match target {
-        crate::types::TriageEnumTarget::Status => "Select Status",
-        crate::types::TriageEnumTarget::Disposition => "Select Disposition",
-        crate::types::TriageEnumTarget::Severity => "Select Severity",
+        TriageEnumTarget::Status => "Select Status",
+        TriageEnumTarget::Disposition => "Select Disposition",
+        TriageEnumTarget::Severity => "Select Severity",
     };
 
     let items: Vec<&str> = match target {
-        crate::types::TriageEnumTarget::Status => {
+        TriageEnumTarget::Status => {
             vec![
                 "New",
                 "Acknowledged",
@@ -427,7 +420,7 @@ fn draw_enum_selector(f: &mut Frame, app: &App) {
                 "Closed",
             ]
         }
-        crate::types::TriageEnumTarget::Disposition => {
+        TriageEnumTarget::Disposition => {
             vec![
                 "Unknown",
                 "ConfirmedThreat",
@@ -438,7 +431,7 @@ fn draw_enum_selector(f: &mut Frame, app: &App) {
                 "NeedsMoreContext",
             ]
         }
-        crate::types::TriageEnumTarget::Severity => {
+        TriageEnumTarget::Severity => {
             vec!["Low", "Medium", "High", "Critical"]
         }
     };
@@ -462,87 +455,112 @@ fn draw_enum_selector(f: &mut Frame, app: &App) {
     f.render_widget(list, popup);
 }
 
-fn handle_enum_select_key(app: &mut App, key: KeyEvent) {
-    let target = app
-        .triage_enum_target
-        .unwrap_or(crate::types::TriageEnumTarget::Status);
-
-    match key.code {
-        KeyCode::Esc => {
-            app.triage_enum_select_mode = false;
-            app.triage_enum_target = None;
-            app.triage_enum_selected = 0;
-        }
-        KeyCode::Char(c) if c.is_ascii_digit() => {
-            let digit = c as usize - '0' as usize;
-            if digit == 0 {
-                app.triage_enum_select_mode = false;
-                app.triage_enum_target = None;
-                app.triage_enum_selected = 0;
-                return;
-            }
-            let idx = digit.saturating_sub(1);
-            if let Some(a) = app.alerts_list.get(app.alerts_selected) {
-                let alert_id = a.alert.id;
-                match target {
-                    crate::types::TriageEnumTarget::Status => {
-                        let statuses = [
-                            crate::types::AlertStatus::New,
-                            crate::types::AlertStatus::Acknowledged,
-                            crate::types::AlertStatus::Investigating,
-                            crate::types::AlertStatus::Escalated,
-                            crate::types::AlertStatus::Closed,
-                        ];
-                        if let Some(&status) = statuses.get(idx) {
-                            app.triage_set_status(status);
-                        }
+fn handle_prompt_key(app: &mut App, mut prompt: TriagePrompt, key: KeyCode) {
+    match (&mut prompt.action, key) {
+        (_, KeyCode::Esc) | (TriageAction::Picker(_), KeyCode::Char('0')) => return,
+        (TriageAction::Picker(_), KeyCode::Char('1'..='9'))
+        | (TriageAction::Input(..), KeyCode::Enter) => {}
+        (action, _) => {
+            if let TriageAction::Input(_, text) = action {
+                match key {
+                    KeyCode::Backspace => {
+                        text.pop();
                     }
-                    crate::types::TriageEnumTarget::Disposition => {
-                        let dispositions = [
-                            crate::types::AlertDisposition::Unknown,
-                            crate::types::AlertDisposition::ConfirmedThreat,
-                            crate::types::AlertDisposition::FalsePositive,
-                            crate::types::AlertDisposition::Benign,
-                            crate::types::AlertDisposition::Duplicate,
-                            crate::types::AlertDisposition::Informational,
-                            crate::types::AlertDisposition::NeedsMoreContext,
-                        ];
-                        if let Some(&disp) = dispositions.get(idx) {
-                            let result = app.db.update_alert_disposition(alert_id, disp, None);
-                            app.finish_triage_mutation(
-                                result,
-                                format!("Disposition: {:?}", disp),
-                                crate::types::NotificationType::Success,
-                            );
-                        }
-                    }
-                    crate::types::TriageEnumTarget::Severity => {
-                        let severities = [
-                            crate::types::Criticality::Low,
-                            crate::types::Criticality::Medium,
-                            crate::types::Criticality::High,
-                            crate::types::Criticality::Critical,
-                        ];
-                        if let Some(&sev) = severities.get(idx) {
-                            let result = app.db.update_alert_severity(alert_id, Some(sev), None);
-                            app.finish_triage_mutation(
-                                result,
-                                format!("Severity: {:?}", sev),
-                                crate::types::NotificationType::Success,
-                            );
-                        }
-                    }
+                    KeyCode::Char(c) => text.push(c),
+                    _ => {}
                 }
             }
-            app.triage_enum_select_mode = false;
-            app.triage_enum_target = None;
-            app.triage_enum_selected = 0;
+            app.triage_prompt = Some(prompt);
+            return;
+        }
+    }
+
+    // A refresh can evict the original row from the bounded queue. Consume the
+    // submit key here so it cannot act on the replacement or switch screens.
+    let alert_id = prompt.alert_id;
+    if app.workbench_state.selected_alert_id() != Some(alert_id) {
+        app.set_notification(
+            "Alert changed. Update canceled.".into(),
+            crate::types::NotificationType::Warning,
+        );
+        return;
+    }
+    match (prompt.action, key) {
+        (TriageAction::Picker(target), KeyCode::Char(digit)) => {
+            let idx = digit as usize - '1' as usize;
+            apply_picker_selection(app, alert_id, target, idx);
+        }
+        (TriageAction::Input(target, text), _) if !text.is_empty() => {
+            let (result, message) = match target {
+                TriageInputTarget::Note => (
+                    app.db.add_alert_note(alert_id, &text),
+                    "Note saved".to_string(),
+                ),
+                TriageInputTarget::Owner => (
+                    app.db.assign_alert_owner(alert_id, Some(&text), None),
+                    format!("Owner set to {text}"),
+                ),
+            };
+            app.finish_triage_mutation(result, message, crate::types::NotificationType::Success);
         }
         _ => {}
     }
 }
 
-fn draw_note_input(f: &mut Frame, app: &App) {
+fn apply_picker_selection(app: &mut App, alert_id: i64, target: TriageEnumTarget, idx: usize) {
+    use crate::types::{AlertDisposition, AlertStatus, Criticality, NotificationType};
+    match target {
+        TriageEnumTarget::Status => {
+            let statuses = [
+                AlertStatus::New,
+                AlertStatus::Acknowledged,
+                AlertStatus::Investigating,
+                AlertStatus::Escalated,
+                AlertStatus::Closed,
+            ];
+            if let Some(&status) = statuses.get(idx) {
+                app.set_alert_status(alert_id, status);
+            }
+        }
+        TriageEnumTarget::Disposition => {
+            let dispositions = [
+                AlertDisposition::Unknown,
+                AlertDisposition::ConfirmedThreat,
+                AlertDisposition::FalsePositive,
+                AlertDisposition::Benign,
+                AlertDisposition::Duplicate,
+                AlertDisposition::Informational,
+                AlertDisposition::NeedsMoreContext,
+            ];
+            if let Some(&disp) = dispositions.get(idx) {
+                let result = app.db.update_alert_disposition(alert_id, disp, None);
+                app.finish_triage_mutation(
+                    result,
+                    format!("Disposition: {:?}", disp),
+                    NotificationType::Success,
+                );
+            }
+        }
+        TriageEnumTarget::Severity => {
+            let severities = [
+                Criticality::Low,
+                Criticality::Medium,
+                Criticality::High,
+                Criticality::Critical,
+            ];
+            if let Some(&sev) = severities.get(idx) {
+                let result = app.db.update_alert_severity(alert_id, Some(sev), None);
+                app.finish_triage_mutation(
+                    result,
+                    format!("Severity: {:?}", sev),
+                    NotificationType::Success,
+                );
+            }
+        }
+    }
+}
+
+fn draw_note_input(f: &mut Frame, app: &App, target: TriageInputTarget, text: &str) {
     let area = f.area();
     let popup = ratatui::layout::Rect {
         x: area.width / 4,
@@ -551,65 +569,18 @@ fn draw_note_input(f: &mut Frame, app: &App) {
         height: 5,
     };
     f.render_widget(Clear, popup);
-    let title = match app.triage_input_target {
-        crate::types::TriageInputTarget::Note => "Add Note — Enter to save, Esc to cancel",
-        crate::types::TriageInputTarget::Owner => "Assign Owner — Enter to save, Esc to cancel",
+    let title = match target {
+        TriageInputTarget::Note => "Add Note — Enter to save, Esc to cancel",
+        TriageInputTarget::Owner => "Assign Owner — Enter to save, Esc to cancel",
     };
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(app.theme.primary));
-    let para = Paragraph::new(app.triage_note_input.as_str())
+    let para = Paragraph::new(text)
         .block(block)
         .style(Style::default().fg(app.theme.fg).bg(app.theme.surface));
     f.render_widget(para, popup);
-}
-
-fn handle_note_input_key(app: &mut App, key: KeyEvent) {
-    match key.code {
-        KeyCode::Esc => {
-            app.triage_note_input_mode = false;
-            app.triage_note_input.clear();
-            app.triage_input_target = crate::types::TriageInputTarget::default();
-            app.input_mode = crate::app::InputMode::Normal;
-        }
-        KeyCode::Enter => {
-            if let Some(a) = app.alerts_list.get(app.alerts_selected) {
-                if !app.triage_note_input.is_empty() {
-                    let (result, success_message) = match app.triage_input_target {
-                        crate::types::TriageInputTarget::Note => (
-                            app.db.add_alert_note(a.alert.id, &app.triage_note_input),
-                            "Note saved".to_string(),
-                        ),
-                        crate::types::TriageInputTarget::Owner => (
-                            app.db.assign_alert_owner(
-                                a.alert.id,
-                                Some(&app.triage_note_input),
-                                None,
-                            ),
-                            format!("Owner set to {}", app.triage_note_input),
-                        ),
-                    };
-                    app.finish_triage_mutation(
-                        result,
-                        success_message,
-                        crate::types::NotificationType::Success,
-                    );
-                }
-            }
-            app.triage_note_input_mode = false;
-            app.triage_note_input.clear();
-            app.triage_input_target = crate::types::TriageInputTarget::default();
-            app.input_mode = crate::app::InputMode::Normal;
-        }
-        KeyCode::Backspace => {
-            app.triage_note_input.pop();
-        }
-        KeyCode::Char(c) => {
-            app.triage_note_input.push(c);
-        }
-        _ => {}
-    }
 }
 
 fn draw_history(f: &mut Frame, app: &App) {
@@ -954,6 +925,91 @@ mod tests {
     }
 
     #[test]
+    fn triage_prompts_never_follow_a_replacement_alert_after_auto_fetch() {
+        use crate::types::{AlertDisposition, AlertStatus};
+        use KeyCode::{Char, Enter};
+        let path = temp_db_path("triage_refresh");
+        let mut app = setup_app_with_alerts(500, &path);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.auto_fetch_rx = Some(rx);
+        let insert = |app: &mut App, key: char| {
+            let alert = &app.alerts_list[0].alert;
+            app.db
+                .create_alert(&AlertCreate {
+                    feed_id: alert.feed_id,
+                    keyword_id: alert.keyword_id,
+                    content_hash: format!("insert-{key}"),
+                    ..Default::default()
+                })
+                .unwrap();
+            tx.send(crate::auto_fetch::AutoFetchMessage::Completed {
+                feeds_attempted: 1,
+                feeds_succeeded: 1,
+                alerts_created: 1,
+                notifications_sent: 0,
+                notifications_failed: 0,
+                errors: vec![],
+            })
+            .unwrap();
+            app.on_tick();
+        };
+        for (key, submit) in [
+            ('s', Char('5')),
+            ('S', Char('4')),
+            ('T', Char('3')),
+            ('N', Enter),
+            ('M', Enter),
+        ] {
+            press(&mut app, Char('G'));
+            let original = app.workbench_state.selected_alert_id().unwrap();
+            let replacement = app.alerts_list[app.alerts_selected - 1].alert.id;
+            // Either row could be closed, so disposition validation cannot hide a wrong target.
+            for id in [original, replacement] {
+                app.db
+                    .update_alert_disposition(id, AlertDisposition::Benign, None)
+                    .unwrap();
+            }
+            let history_len = |id| app.db.list_alert_triage_events(id).unwrap().len();
+            let before = [original, replacement].map(history_len);
+            press(&mut app, Char(key));
+            if submit == Enter {
+                press(&mut app, Char('x'));
+            }
+            insert(&mut app, key);
+            assert_eq!(app.workbench_state.selected_alert_id(), Some(replacement));
+            press(&mut app, submit);
+            assert!(app.triage_prompt.is_none());
+            for (id, count) in [original, replacement].into_iter().zip(before) {
+                let alert = app.db.get_alert(id).unwrap().unwrap();
+                assert_eq!(alert.status, AlertStatus::New, "{key}");
+                assert!(!alert.read);
+                assert_eq!(alert.disposition, AlertDisposition::Benign);
+                assert!(alert.severity_override.is_none());
+                assert!(alert.owner.is_none() && alert.triage_notes.is_none());
+                assert_eq!(
+                    app.db.list_alert_triage_events(id).unwrap().len(),
+                    count,
+                    "{key}"
+                );
+            }
+            assert!(app.notification.as_ref().unwrap().0.contains("canceled"));
+        }
+
+        // A row moving to a different index is still the same target.
+        press(&mut app, Char('k'));
+        let id = app.workbench_state.selected_alert_id().unwrap();
+        press(&mut app, Char('s'));
+        insert(&mut app, 'a');
+        assert_eq!(app.workbench_state.selected_alert_id(), Some(id));
+        press(&mut app, Char('2'));
+        assert_eq!(
+            app.db.get_alert(id).unwrap().unwrap().status,
+            AlertStatus::Acknowledged
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn status_picker_enforces_closure_and_records_reopening() {
         use crate::types::{AlertDisposition, AlertStatus};
         use KeyCode::Char;
@@ -1045,7 +1101,7 @@ mod tests {
         assert!(!app.alerts_detail_view);
         press(&mut app, Char('N'));
         press(&mut app, Esc);
-        assert!(!app.triage_note_input_mode);
+        assert!(app.triage_prompt.is_none());
         press(&mut app, Char('['));
         let reader = screen(&mut app, 80, 24);
         assert!(

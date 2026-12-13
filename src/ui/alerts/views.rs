@@ -5,7 +5,7 @@ use crate::{
     config::AlertLayout,
     sanitize_terminal_text as clean,
     theme::criticality_color,
-    types::{AlertDetailViewModel, AlertStatus},
+    types::{AlertDetailViewModel, AlertStatus, TriageAction},
     ui::utils::time_ago,
 };
 use ratatui::{
@@ -207,8 +207,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     }
     if app.filter_active
         || app.alerts_bulk_mode
-        || app.triage_note_input_mode
-        || app.triage_enum_select_mode
+        || app.triage_prompt.is_some()
         || app.triage_history_view
     {
         first = if app.filter_active {
@@ -220,10 +219,11 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("d", "Delete selected"),
                 ("Esc", "Cancel"),
             ]
-        } else if app.triage_note_input_mode {
-            vec![("Enter", "Save"), ("Esc", "Cancel")]
-        } else if app.triage_enum_select_mode {
-            vec![("1-9", "Choose"), ("Esc", "Cancel")]
+        } else if let Some(prompt) = &app.triage_prompt {
+            match prompt.action {
+                TriageAction::Input(..) => vec![("Enter", "Save"), ("Esc", "Cancel")],
+                TriageAction::Picker(_) => vec![("1-9", "Choose"), ("Esc", "Cancel")],
+            }
         } else {
             vec![("Esc", "Back")]
         };
