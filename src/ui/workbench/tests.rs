@@ -59,6 +59,33 @@ fn workbench_follows_all_ten_tabs_and_settings_sections() {
 }
 
 #[test]
+fn layout_toggles_ignore_key_releases_and_allow_repeat_navigation() {
+    use crossterm::event::{KeyEventKind, KeyModifiers};
+
+    let mut app = app();
+    press(&mut app, Char('3'));
+    for (code, expected) in [
+        (Char('v'), AlertLayout::Classic),
+        (Char('v'), AlertLayout::Workbench),
+        (Char('L'), AlertLayout::Table),
+        (Enter, AlertLayout::Reader),
+        (Enter, AlertLayout::Table),
+        (Char('L'), AlertLayout::Workbench),
+    ] {
+        for kind in [KeyEventKind::Press, KeyEventKind::Release] {
+            app.handle_key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind));
+            assert_eq!(app.workbench_state.layout, expected, "{code:?} {kind:?}");
+        }
+    }
+    app.handle_key(KeyEvent::new_with_kind(
+        Char('j'),
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    assert_eq!(app.workbench_state.selected_alert_index, 1);
+}
+
+#[test]
 fn session_switch_from_reader_keeps_the_current_alert_and_startup_layout() {
     let mut app = app();
     for code in [Char('3'), Char('j'), Enter] {
