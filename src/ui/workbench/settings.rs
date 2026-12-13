@@ -3,7 +3,7 @@ use crate::{
     feed::diagnostics::redact_diagnostic_text,
     ui::{
         indicators::indicator_type_label,
-        settings::{delivery_status_color, secret_ref_label},
+        settings::{delivery_alert_label, delivery_status_color, secret_ref_label},
     },
 };
 use SettingsTab::*;
@@ -248,7 +248,8 @@ fn notifications(f: &mut Frame, app: &mut App, area: Rect) {
             left.inner(Margin::new(1, 2)),
         );
     }
-    let scope = if app.settings_notif_log_all || rows.is_empty() {
+    let all_channels = app.settings_notif_log_all || rows.get(idx).is_none();
+    let scope = if all_channels {
         "All channels"
     } else {
         "Selected channel"
@@ -258,21 +259,31 @@ fn notifications(f: &mut Frame, app: &mut App, area: Rect) {
         lines.push(Line::raw("No deliveries recorded."));
     }
     for d in &app.settings_notif_deliveries {
-        let name = d.alert_title.as_deref().unwrap_or(d.trigger_kind.as_str());
-        lines.push(Line::from(vec![
-            format!("{}   ", d.created_at.format("%m-%d %H:%M")).into(),
+        let mut row = vec![
+            format!("{}  ", d.created_at.format("%m-%d %H:%M")).into(),
             d.status
                 .as_str()
                 .fg(delivery_status_color(app.theme, d.status))
                 .bold(),
             format!(
-                "   {}/{}   {}",
-                d.attempt_count,
-                d.max_attempts,
-                clean(name)
+                "  {}/{}  {}",
+                d.attempt_count, d.max_attempts, d.trigger_kind
             )
             .into(),
-        ]));
+        ];
+        if all_channels {
+            let name = d
+                .notification_name
+                .as_deref()
+                .map(clean)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| format!("Channel #{}", d.notification_id));
+            row.push(format!("  {name}").fg(c));
+        }
+        if let Some(label) = delivery_alert_label(d) {
+            row.push(format!("  {label}").into());
+        }
+        lines.push(Line::from(row));
         if let Some(code) = d.response_code {
             lines.push(Line::raw(format!("HTTP {code}")));
         }

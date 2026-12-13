@@ -418,6 +418,73 @@ fn populated_indicator_job_and_log_previews_show_local_details() {
 }
 
 #[test]
+fn delivery_log_identifies_triggers_alerts_and_channels_in_both_scopes() {
+    use crate::db::{AlertCreate, NotificationCreate};
+    use crate::types::DeliveryTriggerKind::{Alert, Enrichment};
+    let mut app = app();
+    let mut fallback = String::new();
+    for (name, trigger, title) in [("Ops", Enrichment, Some("Risk hit")), ("SOC", Alert, None)] {
+        let channel = app
+            .db
+            .create_notification(&NotificationCreate {
+                name: name.into(),
+                config_json: "{}".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = app
+            .db
+            .create_alert(&AlertCreate {
+                feed_id: app.feeds_list[0].feed.id,
+                keyword_id: app.keywords_list[0].id,
+                title: title.map(String::from),
+                content_hash: format!("delivery-{name}"),
+                ..Default::default()
+            })
+            .unwrap();
+        let delivery = app
+            .db
+            .enqueue_notification_delivery(channel, Some(id), trigger)
+            .unwrap()
+            .unwrap();
+        if title.is_none() {
+            fallback = format!("#{id}");
+            app.db
+                .mark_notification_delivery_failed(delivery, Some(403), "Denied", false)
+                .unwrap();
+        }
+    }
+    press(&mut app, Char('0'));
+    press(&mut app, Tab);
+    let selected = screen(&mut app, 120, 34);
+    assert!(
+        selected
+            .lines()
+            .any(|row| row.contains("enrichment") && row.contains("Risk hit")),
+        "{selected}"
+    );
+    assert!(!selected.contains(&fallback));
+
+    press(&mut app, Char('l'));
+    for (w, h) in [(80, 24), (120, 34)] {
+        let all = screen(&mut app, w, h);
+        assert!(
+            all.lines().any(|row| row.contains("Ops")
+                && row.contains("enrichment")
+                && row.contains("Risk hit")),
+            "{all}"
+        );
+        assert!(
+            all.lines().any(|row| row.contains("SOC")
+                && row.contains("alert")
+                && row.contains(&fallback)
+                && row.contains("failed")),
+            "{all}"
+        );
+    }
+}
+
+#[test]
 fn enrichment_masks_literal_keys_in_both_layouts() {
     let mut app = app();
     for key in [Char('0'), Tab, Tab] {

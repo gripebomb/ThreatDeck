@@ -291,6 +291,15 @@ pub(super) fn delivery_status_color(
     }
 }
 
+pub(super) fn delivery_alert_label(delivery: &NotificationDeliveryRecord) -> Option<String> {
+    delivery
+        .alert_title
+        .as_deref()
+        .map(crate::sanitize_terminal_text)
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| delivery.alert_id.map(|id| format!("#{id}")))
+}
+
 fn draw_notification_deliveries(f: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
     let header = Row::new(vec![
         "Time",
@@ -321,14 +330,10 @@ fn draw_notification_deliveries(f: &mut Frame, app: &mut App, area: ratatui::lay
                 }
                 (None, None) => "-".to_string(),
             };
-            let alert_label = if let Some(title) = delivery.alert_title.as_deref() {
-                truncate_chars(title, 30)
-            } else if delivery.trigger_kind == DeliveryTriggerKind::Test {
-                "test".to_string()
-            } else if let Some(alert_id) = delivery.alert_id {
-                format!("#{alert_id}")
-            } else {
-                "-".to_string()
+            let alert_label = match delivery_alert_label(delivery) {
+                Some(label) => truncate_chars(&label, 30),
+                None if delivery.trigger_kind == DeliveryTriggerKind::Test => "test".into(),
+                None => "-".into(),
             };
             Row::new(vec![
                 Cell::from(delivery.created_at.format("%m-%d %H:%M").to_string()),
