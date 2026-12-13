@@ -55,7 +55,10 @@ fn draw_classic(f: &mut Frame, app: &mut App) {
         ])
         .split(area);
 
-    let title_text = if app.filter_active {
+    let unavailable = app.workbench_state.selection_unavailable() && !app.filter_active;
+    let title_text = if unavailable {
+        "Classic | Alert unavailable".to_string()
+    } else if app.filter_active {
         format!("Alerts | / {}", app.alerts_filter)
     } else {
         let crit = app
@@ -108,9 +111,15 @@ fn draw_classic(f: &mut Frame, app: &mut App) {
         },
     );
 
-    render::draw_workbench(f, app, chunks[1]);
+    if unavailable {
+        views::draw_unavailable(f, chunks[1]);
+    } else {
+        render::draw_workbench(f, app, chunks[1]);
+    }
 
-    let status_text = if app.filter_active {
+    let status_text = if unavailable {
+        "[Esc] Back to list"
+    } else if app.filter_active {
         "-- FILTER -- Type search | [Enter] Keep | [Esc] Clear"
     } else if app.alerts_bulk_mode {
         "-- BULK -- [Space] Select  [a] All  [d] Delete selected  [Esc] Cancel"
@@ -151,10 +160,8 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
 
 fn handle_bulk_key(app: &mut App, key: KeyEvent) {
     if let Some(motion) = motion_from_key(key, &mut app.pending_g) {
-        app.workbench_state.selected_alert_index =
-            move_selection(app.alerts_selected, app.alerts_list.len(), motion);
-        app.workbench_state.reset_scroll();
-        app.workbench_state.reset_ioc_selection();
+        let index = move_selection(app.alerts_selected, app.alerts_list.len(), motion);
+        app.workbench_state.select_alert_at(index);
         app.refresh_workbench_bundle();
         return;
     }
@@ -945,6 +952,83 @@ mod tests {
     }
 
     #[test]
+    fn refresh_never_redirects_shortcuts_in_any_alert_layout() {
+        use crate::config::AlertLayout::*;
+        use crate::types::AlertStatus;
+        use state::AlertPane;
+        use KeyCode::*;
+
+        let path = temp_db_path("alert_layout_eviction");
+        let mut app = setup_app_with_alerts(500, &path);
+        for (i, (layout, focus, width, height)) in [
+            (Classic, Some(BackTab), 80, 24),
+            (Classic, Some(Enter), 80, 24),
+            (Classic, None, 120, 34),
+            (Workbench, Some(BackTab), 120, 34),
+            (Workbench, None, 120, 34),
+            (Table, None, 80, 24),
+            (Table, Some(Enter), 80, 24),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.workbench_state.set_layout(layout);
+            screen(&mut app, width, height);
+            press(&mut app, Char('G'));
+            press(&mut app, Char('k'));
+            if let Some(key) = focus {
+                press(&mut app, key);
+            }
+            screen(&mut app, width, height);
+            let original = app.workbench_state.selected_alert_id().unwrap();
+            insert_and_auto_refresh(&mut app, (b'a' + i as u8) as char);
+            assert_eq!(app.alerts_selected, 499);
+            assert_eq!(app.workbench_bundle.as_ref().unwrap().detail.id, original);
+            let replacement = app.alerts_list[498].alert.id;
+            insert_and_auto_refresh(&mut app, (b'A' + i as u8) as char);
+            let view = screen(&mut app, width, height);
+            for key in ['A', 'I', 'E', ' '] {
+                press(&mut app, Char(key));
+                let alert = app.db.get_alert(replacement).unwrap().unwrap();
+                assert_eq!(alert.status, AlertStatus::New, "{layout:?} {focus:?} {key}");
+                assert!(!alert.read, "{layout:?} {focus:?} {key}");
+            }
+            assert!(view.contains("Alert unavailable"), "{view}");
+            assert!(app.workbench_state.selected_alert_id().is_none());
+            assert!(app.workbench_bundle.is_none());
+            press(&mut app, Esc);
+            assert_eq!(app.workbench_state.layout, layout);
+            assert_eq!(app.workbench_state.focused_pane, AlertPane::List);
+            assert_eq!(
+                app.workbench_bundle.as_ref().unwrap().detail.id,
+                replacement
+            );
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn pending_delete_and_tag_actions_cancel_on_eviction() {
+        use KeyCode::*;
+        let path = temp_db_path("alert_pending_eviction");
+        let mut app = setup_app_with_alerts(500, &path);
+        for (action, submit) in [('d', 'y'), ('t', ' ')] {
+            press(&mut app, Char('G'));
+            let id = app.workbench_state.selected_alert_id().unwrap();
+            press(&mut app, Char(action));
+            assert!(app.show_confirm.is_some() || app.tags_assignment_mode);
+            insert_and_auto_refresh(&mut app, action);
+            press(&mut app, Char(submit));
+            assert!(app.db.get_alert(id).unwrap().is_some());
+            assert!(app.db.get_alert_tags(id).unwrap().is_empty());
+            assert!(app.show_confirm.is_none());
+            assert!(!app.tags_assignment_mode && app.tags_assignment_target.is_none());
+            press(&mut app, Esc);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn reader_blocks_shortcuts_when_auto_fetch_evicts_the_alert() {
         use crate::config::AlertLayout;
         use crate::types::AlertStatus;
@@ -1024,7 +1108,7 @@ mod tests {
                 press(&mut app, Char('x'));
             }
             insert_and_auto_refresh(&mut app, key);
-            assert_eq!(app.workbench_state.selected_alert_id(), Some(replacement));
+            assert_eq!(app.workbench_state.selected_alert_id(), None);
             press(&mut app, submit);
             assert!(app.triage_prompt.is_none());
             for (id, count) in [original, replacement].into_iter().zip(before) {
@@ -1041,6 +1125,8 @@ mod tests {
                 );
             }
             assert!(app.notification.as_ref().unwrap().0.contains("canceled"));
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.workbench_state.selected_alert_id(), Some(replacement));
         }
 
         // A row moving to a different index is still the same target.

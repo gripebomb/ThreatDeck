@@ -234,10 +234,7 @@ fn handle_list_pane_key(app: &mut App, key: KeyEvent) {
         let len = app.workbench_state.alerts.len();
         let new_idx = move_selection(app.workbench_state.selected_alert_index, len, motion);
         if new_idx != app.workbench_state.selected_alert_index {
-            app.workbench_state.selected_alert_index = new_idx;
-            app.workbench_state.detail_scroll = 0;
-            app.workbench_state.context_scroll = 0;
-            app.workbench_state.reset_ioc_selection();
+            app.workbench_state.select_alert_at(new_idx);
             app.refresh_workbench_bundle();
         }
         return;

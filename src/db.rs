@@ -7167,7 +7167,7 @@ pub struct AlertCreate {
     pub metadata_json: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AlertFilter {
     pub text: Option<String>,
     pub criticality: Option<Criticality>,

@@ -548,7 +548,9 @@ impl App {
 
         // Alert prompts own digits and Esc, including while a note is being typed.
         if self.screen == Screen::Alerts
-            && (self.triage_prompt.is_some() || self.triage_history_view || self.alerts_bulk_mode)
+            && (self.triage_prompt.is_some()
+                || self.triage_history_view
+                || (self.alerts_bulk_mode && !self.workbench_state.selection_unavailable()))
         {
             ui::alerts::handle_key(self, key);
             return;
@@ -1580,17 +1582,24 @@ impl App {
             limit: Some(500),
             ..AlertFilter::default()
         };
-        if let Ok(alerts) = self.db.list_alerts(&filter) {
-            self.alerts_list = alerts;
-        }
-        self.refresh_workbench();
-    }
-
-    pub fn refresh_workbench(&mut self) {
-        let items = self.alerts_list.iter().map(AlertListItem::from).collect();
-        self.workbench_state.set_alerts(items);
-        if self.workbench_state.reader_unavailable {
+        let Ok(alerts) = self.db.list_alerts(&filter) else {
+            return;
+        };
+        let items = alerts.iter().map(AlertListItem::from).collect();
+        self.alerts_list = alerts;
+        self.workbench_state.set_alerts(items, filter);
+        if self.workbench_state.selection_unavailable() {
             self.triage_history_view = false;
+        }
+        let current = self.workbench_state.selected_alert_id();
+        if matches!(self.show_confirm, Some(ConfirmDialog::DeleteAlert { id }) if Some(id) != current)
+        {
+            self.show_confirm = None;
+        }
+        if matches!(self.tags_assignment_target, Some(TagAssignmentTarget::Alert(id)) if Some(id) != current)
+        {
+            self.tags_assignment_target = None;
+            self.tags_assignment_mode = false;
         }
         self.refresh_workbench_bundle();
     }
@@ -1644,10 +1653,7 @@ impl App {
             return false;
         };
         let state = &mut self.workbench_state;
-        state.reader_unavailable = false;
-        state.selected_alert_index = index;
-        state.reset_scroll();
-        state.reset_ioc_selection();
+        state.select_alert_at(index);
         state.focused_pane = AlertPane::List;
         self.refresh_workbench_bundle();
         true

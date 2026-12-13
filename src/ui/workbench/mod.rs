@@ -174,10 +174,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     use KeyCode::*;
-    if app.screen == Screen::Alerts && app.workbench_state.reader_unavailable {
+    if app.screen == Screen::Alerts && app.workbench_state.selection_unavailable() {
         match key.code {
             Esc | Enter => {
-                app.workbench_state.toggle_reader();
+                app.workbench_state.return_to_list();
                 app.refresh_workbench_bundle();
             }
             Char('0'..='9' | 'q' | '?') | F(1) => return false,

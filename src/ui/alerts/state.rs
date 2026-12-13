@@ -1,5 +1,6 @@
 use crate::config::AlertLayout;
-use crate::types::{AlertDisposition, AlertListItem, AlertStatus, Criticality};
+use crate::db::AlertFilter;
+use crate::types::AlertListItem;
 
 /// Which pane of the alert workbench is focused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -29,17 +30,6 @@ pub enum AlertSortMode {
     SeverityAsc,
 }
 
-/// Filter state for the alert workbench list.
-#[derive(Debug, Clone, Default)]
-pub struct AlertFilterState {
-    pub text: String,
-    pub criticality: Option<Criticality>,
-    pub status: Option<AlertStatus>,
-    pub disposition: Option<AlertDisposition>,
-    pub unread_only: bool,
-    pub hide_closed: bool,
-}
-
 /// Interaction state for the split-pane alert workbench.
 ///
 /// Tracks pane focus, selection index, context tab, filters, sort mode, and
@@ -49,15 +39,15 @@ pub struct AlertFilterState {
 pub struct AlertWorkbenchState {
     pub layout: AlertLayout,
     return_layout: AlertLayout,
-    /// The list cursor is only a fallback for when the user leaves Reader.
-    pub reader_unavailable: bool,
+    /// After eviction the cursor is a fallback position, never an action target.
+    selection_lost: bool,
     pub compact: bool,
     pub alerts: Vec<AlertListItem>,
     pub focused_pane: AlertPane,
     pub active_context_tab: AlertContextTab,
     pub selected_alert_index: usize,
     pub selected_ioc_index: usize,
-    pub filter: AlertFilterState,
+    filter: AlertFilter,
     pub sort_mode: AlertSortMode,
     pub list_scroll: u16,
     pub detail_scroll: u16,
@@ -70,14 +60,14 @@ impl AlertWorkbenchState {
         Self {
             layout: AlertLayout::default(),
             return_layout: AlertLayout::Workbench,
-            reader_unavailable: false,
+            selection_lost: false,
             compact: false,
             alerts: Vec::new(),
             focused_pane: AlertPane::default(),
             active_context_tab: AlertContextTab::default(),
             selected_alert_index: 0,
             selected_ioc_index: 0,
-            filter: AlertFilterState::default(),
+            filter: AlertFilter::default(),
             sort_mode: AlertSortMode::default(),
             list_scroll: 0,
             detail_scroll: 0,
@@ -90,9 +80,6 @@ impl AlertWorkbenchState {
             self.return_layout = self.layout;
         }
         self.layout = layout;
-        if layout != AlertLayout::Reader {
-            self.reader_unavailable = false;
-        }
         self.focused_pane = AlertPane::List;
         self.detail_scroll = 0;
     }
@@ -116,20 +103,47 @@ impl AlertWorkbenchState {
         }
     }
 
+    /// Empty lists keep their normal search controls. If rows reappear later,
+    /// the lost selection still needs to be acknowledged.
+    pub fn selection_unavailable(&self) -> bool {
+        self.selection_lost && (self.layout == AlertLayout::Reader || !self.alerts.is_empty())
+    }
+
+    pub fn select_alert_at(&mut self, index: usize) {
+        self.selection_lost = false;
+        self.selected_alert_index = index;
+        self.reset_scroll();
+        self.reset_ioc_selection();
+    }
+
+    pub fn return_to_list(&mut self) {
+        if self.layout == AlertLayout::Reader {
+            self.toggle_reader();
+        }
+        self.focused_pane = AlertPane::List;
+        self.select_alert_at(self.selected_alert_index);
+    }
+
     /// Preserve the alert identity even when newer records move it down the queue.
-    pub fn set_alerts(&mut self, alerts: Vec<AlertListItem>) {
+    pub fn set_alerts(&mut self, alerts: Vec<AlertListItem>, filter: AlertFilter) {
         let previous = self.selected_alert_id();
         let removed = crate::ui::list::replace_rows(
-            !self.reader_unavailable,
+            !self.selection_lost,
             &mut self.alerts,
             &mut self.selected_alert_index,
             alerts,
             |row| row.id,
         );
-        if removed && self.layout == AlertLayout::Reader {
-            self.reader_unavailable = true;
+        // Filtering the list deliberately selects from a new result set. A refresh
+        // of the same queue, or a focused detail pane, must never change targets.
+        let inspecting = self.layout == AlertLayout::Reader || self.focused_pane != AlertPane::List;
+        if self.filter != filter && !inspecting {
+            self.selection_lost = false;
+        } else if removed {
+            self.selection_lost = true;
             self.focused_pane = AlertPane::List;
         }
+        self.filter = filter;
         if self.selected_alert_id() != previous {
             self.reset_scroll();
             self.reset_ioc_selection();
@@ -137,7 +151,7 @@ impl AlertWorkbenchState {
     }
 
     pub fn selected_alert(&self) -> Option<&AlertListItem> {
-        if self.reader_unavailable {
+        if self.selection_lost {
             return None;
         }
         self.alerts.get(self.selected_alert_index)
@@ -310,7 +324,10 @@ mod tests {
     #[test]
     fn test_selection_clamps_at_top() {
         let mut s = AlertWorkbenchState::new();
-        s.set_alerts(vec![make_item(1), make_item(2), make_item(3)]);
+        s.set_alerts(
+            vec![make_item(1), make_item(2), make_item(3)],
+            AlertFilter::default(),
+        );
         assert_eq!(s.selected_alert_index, 0);
         s.move_selection_up();
         assert_eq!(s.selected_alert_index, 0);
@@ -319,7 +336,10 @@ mod tests {
     #[test]
     fn test_selection_clamps_at_bottom() {
         let mut s = AlertWorkbenchState::new();
-        s.set_alerts(vec![make_item(1), make_item(2), make_item(3)]);
+        s.set_alerts(
+            vec![make_item(1), make_item(2), make_item(3)],
+            AlertFilter::default(),
+        );
         s.move_selection_down();
         s.move_selection_down();
         assert_eq!(s.selected_alert_index, 2);
@@ -330,7 +350,10 @@ mod tests {
     #[test]
     fn test_selection_move_resets_scroll() {
         let mut s = AlertWorkbenchState::new();
-        s.set_alerts(vec![make_item(1), make_item(2), make_item(3)]);
+        s.set_alerts(
+            vec![make_item(1), make_item(2), make_item(3)],
+            AlertFilter::default(),
+        );
         s.detail_scroll = 10;
         s.context_scroll = 5;
         s.move_selection_down();
@@ -342,7 +365,7 @@ mod tests {
     #[test]
     fn test_selection_no_move_keeps_scroll() {
         let mut s = AlertWorkbenchState::new();
-        s.set_alerts(vec![make_item(1)]);
+        s.set_alerts(vec![make_item(1)], AlertFilter::default());
         s.detail_scroll = 10;
         s.move_selection_down();
         assert_eq!(s.detail_scroll, 10);
@@ -352,14 +375,14 @@ mod tests {
     fn test_set_alerts_clamps_selection() {
         let mut s = AlertWorkbenchState::new();
         s.selected_alert_index = 5;
-        s.set_alerts(vec![make_item(1), make_item(2)]);
+        s.set_alerts(vec![make_item(1), make_item(2)], AlertFilter::default());
         assert_eq!(s.selected_alert_index, 1);
     }
 
     #[test]
     fn test_set_alerts_empty_resets_selection() {
         let mut s = AlertWorkbenchState::new();
-        s.set_alerts(Vec::new());
+        s.set_alerts(Vec::new(), AlertFilter::default());
         assert_eq!(s.selected_alert_index, 0);
     }
 
@@ -438,13 +461,27 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_through_an_empty_queue_does_not_select_an_unrelated_alert() {
+        let mut s = AlertWorkbenchState::new();
+        s.set_alerts(vec![make_item(1)], AlertFilter::default());
+        s.set_alerts(Vec::new(), AlertFilter::default());
+        s.set_alerts(vec![make_item(2)], AlertFilter::default());
+        assert_eq!(s.selected_alert_id(), None);
+        s.return_to_list();
+        assert_eq!(s.selected_alert_id(), Some(2));
+    }
+
+    #[test]
     fn test_selected_alert_id() {
         let mut s = AlertWorkbenchState::new();
-        s.set_alerts(vec![make_item(10), make_item(20), make_item(30)]);
+        s.set_alerts(
+            vec![make_item(10), make_item(20), make_item(30)],
+            AlertFilter::default(),
+        );
         assert_eq!(s.selected_alert_id(), Some(10));
         s.move_selection_down();
         assert_eq!(s.selected_alert_id(), Some(20));
-        s.set_alerts(Vec::new());
+        s.set_alerts(Vec::new(), AlertFilter::default());
         assert_eq!(s.selected_alert_id(), None);
     }
 }

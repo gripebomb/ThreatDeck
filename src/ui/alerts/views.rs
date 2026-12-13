@@ -32,15 +32,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let wide = !state.compact;
     let layout = state.layout;
     let count = state.alerts.len();
-    if state.reader_unavailable && !app.filter_active {
-        let (body, footer) = workbench::shell(f, app, "Reader", Line::raw("Alert unavailable"), "");
-        f.render_widget(
-            Paragraph::new(
-                "This alert is no longer in the queue. Press Esc to return to the list.",
-            )
-            .centered(),
-            body.inner(ratatui::layout::Margin::new(1, 2)),
+    if state.selection_unavailable() && !app.filter_active {
+        let (body, footer) = workbench::shell(
+            f,
+            app,
+            &format!("{layout:?}"),
+            Line::raw("Alert unavailable"),
+            "",
         );
+        draw_unavailable(f, body);
         workbench::footer(f, app, footer, &[("Esc", "Back to list")], &[]);
         return;
     }
@@ -156,6 +156,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         AlertLayout::Reader => draw_detail(f, app, body, true),
         AlertLayout::Classic => unreachable!(),
     }
+}
+
+pub(super) fn draw_unavailable(f: &mut Frame, body: Rect) {
+    f.render_widget(
+        Paragraph::new("This alert is no longer in the queue. Press Esc to return to the list.")
+            .centered(),
+        body.inner(ratatui::layout::Margin::new(1, 2)),
+    );
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
