@@ -12,7 +12,7 @@ use ratatui::{
 /// Render the bottom-right context panel with three tabs: IOCs, Metadata,
 /// and Triage History. The active tab is selected from `workbench_state`.
 /// When `focused`, the panel border is drawn in the theme primary color.
-pub fn draw_context_panel(f: &mut Frame, app: &App, area: Rect, focused: bool) {
+pub fn draw_context_panel(f: &mut Frame, app: &mut App, area: Rect, focused: bool) {
     // Split: a fixed-height tab bar on top, content fills the remainder.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -68,9 +68,14 @@ pub fn draw_context_panel(f: &mut Frame, app: &App, area: Rect, focused: bool) {
     let content_inner = content_block.inner(content_area);
     f.render_widget(content_block, content_area);
 
+    app.workbench_state.context_scroll = draw_content(f, app, content_inner);
+}
+
+/// Return the visible scroll offset so held navigation keys cannot scroll past the end.
+pub(super) fn draw_content(f: &mut Frame, app: &App, content_inner: Rect) -> u16 {
     // Tiny terminal safety: nothing fits, stop here.
     if content_inner.width == 0 || content_inner.height == 0 {
-        return;
+        return 0;
     }
 
     // No alert loaded -> empty state.
@@ -79,13 +84,16 @@ pub fn draw_context_panel(f: &mut Frame, app: &App, area: Rect, focused: bool) {
             let empty =
                 Paragraph::new("No alert selected.").style(Style::default().fg(app.theme.muted));
             f.render_widget(empty, content_inner);
-            return;
+            return 0;
         }
         Some(b) => b,
     };
 
     match app.workbench_state.active_context_tab {
-        AlertContextTab::Iocs => draw_iocs(f, app, content_inner, &bundle.indicators),
+        AlertContextTab::Iocs => {
+            draw_iocs(f, app, content_inner, &bundle.indicators);
+            0
+        }
         AlertContextTab::Metadata => draw_metadata(
             f,
             app,
@@ -107,7 +115,7 @@ fn draw_iocs(f: &mut Frame, app: &App, area: Rect, indicators: &[IndicatorViewMo
         return;
     }
 
-    let header = Row::new(vec!["Type", "Value", "Sightings", "Risk", "Reputation"]).style(
+    let header = Row::new(vec!["Type", "Value", "Seen", "Risk", "Reputation"]).style(
         Style::default()
             .fg(app.theme.primary)
             .add_modifier(Modifier::BOLD),
@@ -147,27 +155,34 @@ fn draw_iocs(f: &mut Frame, app: &App, area: Rect, indicators: &[IndicatorViewMo
     let table = Table::new(
         rows,
         vec![
-            Constraint::Length(12),
-            Constraint::Min(20),
-            Constraint::Length(9),
-            Constraint::Length(6),
-            Constraint::Length(12),
+            Constraint::Length(10),
+            Constraint::Min(10),
+            Constraint::Length(5),
+            Constraint::Length(5),
+            Constraint::Length(10),
         ],
     )
     .header(header)
-    .block(Block::default().title("Indicators"));
-    f.render_widget(table, area);
+    .highlight_symbol(
+        if app.workbench_state.focused_pane == super::state::AlertPane::Context {
+            "› "
+        } else {
+            ""
+        },
+    );
+    let mut state = ratatui::widgets::TableState::default().with_selected(selected);
+    f.render_stateful_widget(table, area, &mut state);
 }
 
 /// Metadata tab: pretty-printed alert metadata JSON, or an empty-state message.
-fn draw_metadata(f: &mut Frame, app: &App, area: Rect, metadata_json: Option<&str>) {
+fn draw_metadata(f: &mut Frame, app: &App, area: Rect, metadata_json: Option<&str>) -> u16 {
     let raw = match metadata_json {
         Some(s) if !s.is_empty() => s,
         _ => {
             let empty = Paragraph::new("No metadata available.")
                 .style(Style::default().fg(app.theme.muted));
             f.render_widget(empty, area);
-            return;
+            return 0;
         }
     };
 
@@ -179,18 +194,30 @@ fn draw_metadata(f: &mut Frame, app: &App, area: Rect, metadata_json: Option<&st
 
     let paragraph = Paragraph::new(pretty)
         .style(Style::default().fg(app.theme.fg))
-        .wrap(Wrap { trim: false })
-        .scroll((app.workbench_state.context_scroll, 0));
-    f.render_widget(paragraph, area);
+        .wrap(Wrap { trim: false });
+    let mut offset = app.workbench_state.context_scroll;
+    if offset > 0 {
+        let max = paragraph
+            .line_count(area.width)
+            .saturating_sub(area.height as usize);
+        offset = usize::from(offset).min(max) as u16;
+    }
+    f.render_widget(paragraph.scroll((offset, 0)), area);
+    offset
 }
 
 /// Triage History tab: a table of triage events, or an empty-state message.
-fn draw_triage_history(f: &mut Frame, app: &App, area: Rect, events: &[TriageEventViewModel]) {
+fn draw_triage_history(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    events: &[TriageEventViewModel],
+) -> u16 {
     if events.is_empty() {
         let empty = Paragraph::new("No triage history recorded.")
             .style(Style::default().fg(app.theme.muted));
         f.render_widget(empty, area);
-        return;
+        return 0;
     }
 
     let header = Row::new(vec!["Time", "Event", "Change", "Actor"]).style(
@@ -198,7 +225,10 @@ fn draw_triage_history(f: &mut Frame, app: &App, area: Rect, events: &[TriageEve
             .fg(app.theme.primary)
             .add_modifier(Modifier::BOLD),
     );
-    let rows = events.iter().map(|ev| {
+    let visible_rows = usize::from(area.height.saturating_sub(1));
+    let offset = usize::from(app.workbench_state.context_scroll)
+        .min(events.len().saturating_sub(visible_rows));
+    let rows = events.iter().rev().skip(offset).map(|ev| {
         let mut change = match (&ev.old_value, &ev.new_value) {
             (Some(old), Some(new)) => format!("{} → {}", old, new),
             (None, Some(new)) => new.clone(),
@@ -222,11 +252,11 @@ fn draw_triage_history(f: &mut Frame, app: &App, area: Rect, events: &[TriageEve
         vec![
             Constraint::Length(16),
             Constraint::Length(16),
-            Constraint::Min(20),
-            Constraint::Length(12),
+            Constraint::Min(10),
+            Constraint::Length(9),
         ],
     )
-    .header(header)
-    .block(Block::default().title("Triage History"));
+    .header(header);
     f.render_widget(table, area);
+    offset as u16
 }

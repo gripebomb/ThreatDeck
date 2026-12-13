@@ -212,7 +212,7 @@ fn format_optional_ts(ts: Option<chrono::DateTime<chrono::Utc>>) -> String {
         .unwrap_or_else(|| "Never".into())
 }
 
-fn format_attempt_detail(attempt: &FetchAttempt) -> String {
+pub(super) fn format_attempt_detail(attempt: &FetchAttempt) -> String {
     let result = if attempt.success { "ok" } else { "failed" };
     let http_status = attempt
         .http_status
@@ -239,7 +239,7 @@ fn format_attempt_detail(attempt: &FetchAttempt) -> String {
     )
 }
 
-fn format_attempt_line(attempt: &FetchAttempt) -> String {
+pub(super) fn format_attempt_line(attempt: &FetchAttempt) -> String {
     let time = attempt
         .attempted_at
         .map(|dt| dt.format("%H:%M").to_string())
@@ -546,6 +546,14 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
 /// - Normal: Tab moves between fields, i/Enter enters Typing mode, Space toggles, arrows cycle
 /// - Typing: characters are appended to the focused field, Backspace deletes, Enter submits, Esc exits typing
 fn handle_form_key(app: &mut App, key: KeyEvent) {
+    if key.code == KeyCode::Char('s')
+        && key
+            .modifiers
+            .contains(crossterm::event::KeyModifiers::CONTROL)
+    {
+        submit_feed_form(app);
+        return;
+    }
     match app.input_mode {
         InputMode::Normal => handle_form_normal_mode(app, key),
         InputMode::Typing => handle_form_typing_mode(app, key),
@@ -691,6 +699,12 @@ fn cycle_feed_type(app: &mut App, forward: bool) {
 }
 
 fn submit_feed_form(app: &mut App) {
+    if app.feeds_form.name.trim().is_empty() {
+        return app.focus_missing_field(0, "Feed name");
+    }
+    if app.feeds_form.url.trim().is_empty() {
+        return app.focus_missing_field(1, "Feed URL");
+    }
     let create = crate::db::FeedCreate {
         name: app.feeds_form.name.clone(),
         url: app.feeds_form.url.clone(),

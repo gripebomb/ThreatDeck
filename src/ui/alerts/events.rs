@@ -1,7 +1,7 @@
 //! Keyboard event handling for the split-pane alert workbench.
 //!
 //! Dispatches keys based on the focused pane:
-//! - List pane: alert selection (j/k/g/G/arrows), Enter to focus details
+//! - List focus: alert selection (j/k/gg/G/arrows), Enter opens Reader or focuses Classic details
 //! - Details pane: vertical scroll (j/k/arrows)
 //! - Context pane: tab switching ([/]), vertical scroll (j/k/arrows)
 //!
@@ -9,21 +9,86 @@
 //! work regardless of focused pane.
 
 use crate::app::App;
-use crate::types::{Criticality, NotificationType, TriageEnumTarget};
+use crate::config::AlertLayout;
+use crate::types::{
+    Criticality, NotificationType, TriageAction, TriageEnumTarget, TriageInputTarget, TriagePrompt,
+};
 use crate::ui::alerts::state::{AlertContextTab, AlertPane};
 use crate::ui::list::{motion_from_key, move_selection};
 use crossterm::event::{KeyCode, KeyEvent};
+
+/// Consume Esc within Alerts before the application returns to the previous screen.
+pub fn back(app: &mut App) -> bool {
+    let state = &mut app.workbench_state;
+    if state.layout == AlertLayout::Reader
+        && (state.alerts.is_empty() || state.focused_pane == AlertPane::List)
+    {
+        state.toggle_reader();
+    } else if state.focused_pane != AlertPane::List {
+        state.focus_pane(AlertPane::List);
+    } else if !app.alerts_filter.is_empty()
+        || app.alerts_filter_criticality.is_some()
+        || app.alerts_filter_status.is_some()
+        || app.alerts_filter_disposition.is_some()
+        || app.alerts_filter_unread_only
+    {
+        app.alerts_filter.clear();
+        app.alerts_filter_criticality = None;
+        app.alerts_filter_status = None;
+        app.alerts_filter_disposition = None;
+        app.alerts_filter_unread_only = false;
+        app.refresh_alerts();
+    } else {
+        return false;
+    }
+    true
+}
 
 /// Handle a key in workbench (normal) mode.
 pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
     // ── Global keys (any pane) ──────────────────────────────────────────────
     match key.code {
+        KeyCode::Char('L') => {
+            let state = &mut app.workbench_state;
+            state.set_layout(if state.layout == AlertLayout::Table {
+                AlertLayout::Workbench
+            } else {
+                AlertLayout::Table
+            });
+            return;
+        }
+        KeyCode::Enter if app.workbench_state.layout != AlertLayout::Classic => {
+            app.workbench_state.toggle_reader();
+            return;
+        }
+        KeyCode::Char('[' | ']') if app.workbench_state.layout != AlertLayout::Classic => {
+            app.workbench_state.reveal_context();
+            handle_context_pane_key(app, key);
+            return;
+        }
         KeyCode::Tab => {
+            app.workbench_state.reveal_context();
             app.workbench_state.focus_next_pane();
             return;
         }
         KeyCode::BackTab => {
+            app.workbench_state.reveal_context();
             app.workbench_state.focus_prev_pane();
+            return;
+        }
+        KeyCode::Char(' ') => {
+            if let Some(alert) = app.workbench_state.selected_alert() {
+                match app.db.mark_alert_read(alert.id, !alert.read) {
+                    Ok(()) => {
+                        app.refresh_alerts();
+                        app.refresh_dashboard();
+                    }
+                    Err(err) => app.set_notification(
+                        format!("Read status unchanged: {err}"),
+                        NotificationType::Error,
+                    ),
+                }
+            }
             return;
         }
         KeyCode::Char('r') => {
@@ -54,36 +119,31 @@ pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
             return;
         }
         KeyCode::Char('N') => {
-            app.triage_note_input_mode = true;
-            app.triage_note_input.clear();
-            app.triage_input_target = crate::types::TriageInputTarget::Note;
-            app.input_mode = crate::app::InputMode::Typing;
-            return;
+            return open_prompt(
+                app,
+                TriageAction::Input(TriageInputTarget::Note, String::new()),
+            )
         }
         KeyCode::Char('M') => {
-            app.triage_note_input_mode = true;
-            app.triage_note_input.clear();
-            app.triage_input_target = crate::types::TriageInputTarget::Owner;
-            app.input_mode = crate::app::InputMode::Typing;
-            return;
+            return open_prompt(
+                app,
+                TriageAction::Input(TriageInputTarget::Owner, String::new()),
+            )
         }
         KeyCode::Char('s') => {
-            app.triage_enum_select_mode = true;
-            app.triage_enum_target = Some(TriageEnumTarget::Status);
-            return;
+            return open_prompt(app, TriageAction::Picker(TriageEnumTarget::Status))
         }
         KeyCode::Char('S') => {
-            app.triage_enum_select_mode = true;
-            app.triage_enum_target = Some(TriageEnumTarget::Severity);
-            return;
+            return open_prompt(app, TriageAction::Picker(TriageEnumTarget::Severity))
         }
         KeyCode::Char('T') => {
-            app.triage_enum_select_mode = true;
-            app.triage_enum_target = Some(TriageEnumTarget::Disposition);
-            return;
+            return open_prompt(app, TriageAction::Picker(TriageEnumTarget::Disposition))
         }
         KeyCode::Char('H') => {
-            app.triage_history_view = true;
+            app.triage_history_alert_id = app.workbench_state.selected_alert_id();
+            if app.triage_history_alert_id.is_none() {
+                app.set_notification("No alert selected".into(), NotificationType::Warning);
+            }
             return;
         }
         KeyCode::Char('R') => {
@@ -96,23 +156,29 @@ pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
             );
             return;
         }
-        KeyCode::Char('d') => {
-            if let Some(a) = app.alerts_list.get(app.alerts_selected) {
-                app.show_confirm =
-                    Some(crate::types::ConfirmDialog::DeleteAlert { id: a.alert.id });
+        KeyCode::Char('d')
+            if !key
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL) =>
+        {
+            if let Some(id) = app.workbench_state.selected_alert_id() {
+                app.show_confirm = Some(crate::types::ConfirmDialog::DeleteAlert { id });
             }
             return;
         }
         KeyCode::Char('b') => {
+            if app.workbench_state.layout == AlertLayout::Reader {
+                app.workbench_state.toggle_reader();
+            }
+            app.workbench_state.focus_pane(AlertPane::List);
             app.alerts_bulk_mode = true;
             app.alerts_selected_bulk.clear();
             return;
         }
         KeyCode::Char('t') => {
-            if let Some(a) = app.alerts_list.get(app.alerts_selected) {
+            if let Some(id) = app.workbench_state.selected_alert_id() {
                 app.tags_assignment_mode = true;
-                app.tags_assignment_target =
-                    Some(crate::types::TagAssignmentTarget::Alert(a.alert.id));
+                app.tags_assignment_target = Some(crate::types::TagAssignmentTarget::Alert(id));
                 app.refresh_tags();
             }
             return;
@@ -157,34 +223,28 @@ pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
     }
 }
 
+fn open_prompt(app: &mut App, action: TriageAction) {
+    let Some(alert_id) = app.workbench_state.selected_alert_id() else {
+        app.set_notification("No alert selected".into(), NotificationType::Warning);
+        return;
+    };
+    app.triage_prompt = Some(TriagePrompt { alert_id, action });
+}
+
 /// Handle keys when the alert list pane is focused.
 fn handle_list_pane_key(app: &mut App, key: KeyEvent) {
     if let Some(motion) = motion_from_key(key, &mut app.pending_g) {
         let len = app.workbench_state.alerts.len();
         let new_idx = move_selection(app.workbench_state.selected_alert_index, len, motion);
         if new_idx != app.workbench_state.selected_alert_index {
-            app.workbench_state.selected_alert_index = new_idx;
-            app.workbench_state.detail_scroll = 0;
-            app.workbench_state.context_scroll = 0;
-            app.workbench_state.reset_ioc_selection();
+            app.workbench_state.select_alert_at(new_idx);
             app.refresh_workbench_bundle();
         }
         return;
     }
 
-    match key.code {
-        KeyCode::Enter => {
-            app.workbench_state.focus_pane(AlertPane::Details);
-        }
-        KeyCode::Char(' ') => {
-            if let Some(a) = app.alerts_list.get(app.alerts_selected) {
-                let new_read = !a.alert.read;
-                let _ = app.db.mark_alert_read(a.alert.id, new_read);
-                app.refresh_alerts();
-                app.refresh_dashboard();
-            }
-        }
-        _ => {}
+    if key.code == KeyCode::Enter {
+        app.workbench_state.focus_pane(AlertPane::Details);
     }
 }
 
@@ -559,10 +619,11 @@ mod tests {
     }
 
     #[test]
-    fn enter_from_list_focuses_details() {
+    fn classic_enter_from_list_focuses_details() {
         let path = temp_db_path("enter");
         let _ = std::fs::remove_file(&path);
         let mut app = setup_app(2, &path);
+        app.workbench_state.set_layout(AlertLayout::Classic);
         assert_eq!(app.workbench_state.focused_pane, AlertPane::List);
         handle_workbench_key(&mut app, make_key(KeyCode::Enter));
         assert_eq!(app.workbench_state.focused_pane, AlertPane::Details);

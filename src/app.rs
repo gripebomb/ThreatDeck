@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -13,6 +13,7 @@ use crate::types::*;
 use crate::ui;
 use crate::ui::alerts::state::{AlertContextTab, AlertPane, AlertWorkbenchState};
 use crate::ui::command_palette::{AppAction, CommandAction, CommandId, CommandPalette, ModalKind};
+use crate::ui::list::replace_rows;
 use std::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +62,11 @@ pub struct App {
     pub pending_g: bool,
 
     // Dashboard
+    pub dashboard_selected: usize,
+    pub dashboard_trend: Vec<(String, i64)>,
+    pub preview: ui::workbench::Preview,
     pub dashboard_stats: Stats,
+    pub dashboard_health_percent: i64,
     pub dashboard_recent_alerts: Vec<AlertWithMeta>,
     pub dashboard_criticality_data: Vec<(Criticality, i64)>,
     pub dashboard_status_counts: std::collections::HashMap<String, i64>,
@@ -90,17 +95,12 @@ pub struct App {
     pub alerts_detail_view: bool,
     pub alerts_bulk_mode: bool,
     pub alerts_selected_bulk: HashSet<i64>,
-    pub triage_history_view: bool,
-    pub triage_enum_select_mode: bool,
-    pub triage_enum_target: Option<TriageEnumTarget>,
-    pub triage_enum_selected: usize,
-    pub triage_note_input_mode: bool,
-    pub triage_note_input: String,
+    pub triage_history_alert_id: Option<i64>,
+    pub triage_prompt: Option<TriagePrompt>,
 
     // Alert Workbench
     pub workbench_state: AlertWorkbenchState,
     pub workbench_bundle: Option<AlertWorkbenchBundle>,
-    pub triage_input_target: crate::types::TriageInputTarget,
 
     // Articles
     pub articles_list: Vec<FeedItemWithFeed>,
@@ -129,9 +129,7 @@ pub struct App {
     pub keywords_show_form: bool,
     pub keywords_form: KeywordForm,
     pub keywords_form_edit_id: Option<i64>,
-    pub keywords_test_mode: bool,
-    pub keywords_test_input: String,
-    pub keywords_test_results: Vec<MatchResult>,
+    pub keyword_test: Option<crate::keyword::KeywordTest>,
 
     // Tags
     pub tags_list: Vec<Tag>,
@@ -178,6 +176,21 @@ pub struct App {
 }
 
 impl App {
+    fn previewing(&self, screen: Screen) -> bool {
+        (self.screen == screen && self.preview.is_expanded())
+            || (screen == Screen::Articles && self.articles_reader)
+    }
+
+    fn selection_removed(&mut self, screen: Screen) {
+        if screen == Screen::Articles {
+            self.articles_reader = false;
+            self.articles_scroll = 0;
+        }
+        if self.screen == screen {
+            self.preview.invalidate();
+        }
+    }
+
     pub fn new(db: Db, config: AppConfig, paths: Paths) -> Self {
         let theme = get_runtime_theme(&config.theme);
         let (notify_worker_tx, notify_worker_rx) = mpsc::channel();
@@ -186,6 +199,11 @@ impl App {
             prev_screen: None,
             db,
             theme,
+            workbench_state: {
+                let mut state = AlertWorkbenchState::new();
+                state.set_layout(config.alert_layout);
+                state
+            },
             config,
             paths,
             running: true,
@@ -197,7 +215,11 @@ impl App {
             input_mode: InputMode::Normal,
             filter_active: false,
             pending_g: false,
+            dashboard_selected: 0,
+            dashboard_trend: Vec::new(),
+            preview: Default::default(),
             dashboard_stats: Stats::default(),
+            dashboard_health_percent: 100,
             dashboard_recent_alerts: Vec::new(),
             dashboard_criticality_data: Vec::new(),
             dashboard_status_counts: std::collections::HashMap::new(),
@@ -222,15 +244,9 @@ impl App {
             alerts_detail_view: false,
             alerts_bulk_mode: false,
             alerts_selected_bulk: HashSet::new(),
-            triage_history_view: false,
-            triage_enum_select_mode: false,
-            triage_enum_target: None,
-            triage_enum_selected: 0,
-            triage_note_input_mode: false,
-            triage_note_input: String::new(),
-            workbench_state: AlertWorkbenchState::default(),
+            triage_history_alert_id: None,
+            triage_prompt: None,
             workbench_bundle: None,
-            triage_input_target: crate::types::TriageInputTarget::default(),
             articles_list: Vec::new(),
             articles_selected: 0,
             articles_filter: String::new(),
@@ -251,9 +267,7 @@ impl App {
             keywords_show_form: false,
             keywords_form: KeywordForm::default(),
             keywords_form_edit_id: None,
-            keywords_test_mode: false,
-            keywords_test_input: String::new(),
-            keywords_test_results: Vec::new(),
+            keyword_test: None,
             tags_list: Vec::new(),
             tag_usage_counts: HashMap::new(),
             tags_selected: 0,
@@ -449,6 +463,7 @@ impl App {
     }
 
     pub fn switch_screen(&mut self, screen: Screen) {
+        self.preview = Default::default();
         self.prev_screen = Some(self.screen);
         self.screen = screen;
         self.show_help = false;
@@ -472,12 +487,20 @@ impl App {
     }
 
     pub fn go_back(&mut self) {
+        self.preview = Default::default();
         if let Some(prev) = self.prev_screen.take() {
             self.screen = prev;
+            if prev == Screen::Dashboard {
+                self.refresh_dashboard();
+            }
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+
         if self.command_palette.state.is_open {
             self.handle_palette_key(key);
             return;
@@ -512,9 +535,24 @@ impl App {
             return;
         }
 
+        if self.screen == Screen::Keywords && self.keyword_test.is_some() {
+            ui::keywords::handle_key(self, key);
+            return;
+        }
+
         // Modal shortcuts (notably 1/2) take precedence over screen navigation.
         if self.screen == Screen::Settings && self.settings_notif_form {
             ui::settings::handle_key(self, key);
+            return;
+        }
+
+        // Alert prompts own digits and Esc, including while a note is being typed.
+        if self.screen == Screen::Alerts
+            && (self.triage_prompt.is_some()
+                || self.triage_history_alert_id.is_some()
+                || (self.alerts_bulk_mode && !self.workbench_state.selection_unavailable()))
+        {
+            ui::alerts::handle_key(self, key);
             return;
         }
 
@@ -527,8 +565,16 @@ impl App {
             return;
         }
 
+        if self.in_form() {
+            self.handle_screen_key(key);
+            return;
+        }
+        if ui::workbench::handle_key(self, key) {
+            return;
+        }
+
         match key.code {
-            KeyCode::Char('q') if !self.in_form() => self.running = false,
+            KeyCode::Char('q') => self.running = false,
             KeyCode::Char('1') => self.switch_screen(Screen::Dashboard),
             KeyCode::Char('2') => self.switch_screen(Screen::Feeds),
             KeyCode::Char('3') => self.switch_screen(Screen::Alerts),
@@ -563,7 +609,18 @@ impl App {
                 if let Some(cmd) = self.command_palette.state.selected_command() {
                     let cmd_id = cmd.id;
                     let action = cmd.action;
+                    let valid = self
+                        .command_palette
+                        .state
+                        .can_execute(cmd, &self.command_context());
                     self.command_palette.state.close();
+                    if !valid {
+                        self.set_notification(
+                            "Selection changed. Command canceled.".into(),
+                            NotificationType::Warning,
+                        );
+                        return;
+                    }
                     self.execute_command(cmd_id, action);
                 }
             }
@@ -600,13 +657,19 @@ impl App {
         };
         ui::command_palette::registry::CommandContext {
             current_screen: self.screen,
-            has_selected_feed: self.feeds_list.get(self.feeds_selected).is_some(),
-            has_selected_alert: self.workbench_state.selected_alert_id().is_some(),
-            has_selected_keyword: self.keywords_list.get(self.keywords_selected).is_some(),
-            has_selected_notification: self
+            selected_feed_id: self
+                .feeds_list
+                .get(self.feeds_selected)
+                .map(|row| row.feed.id),
+            selected_alert_id: self.selected_alert_id(),
+            selected_keyword_id: self
+                .keywords_list
+                .get(self.keywords_selected)
+                .map(|row| row.id),
+            selected_notification_id: self
                 .settings_notifications
                 .get(self.settings_notif_selected)
-                .is_some(),
+                .map(|row| row.id),
             discord_configured: has_channel(NotificationChannel::Discord),
             webhook_configured: has_channel(NotificationChannel::Webhook),
             email_configured: has_channel(NotificationChannel::Email),
@@ -768,37 +831,37 @@ impl App {
                     crate::types::NotificationType::Info,
                 );
             }
-            AppAction::AlertMarkSelectedRead => {
-                if let Some(a) = self.alerts_list.get(self.alerts_selected) {
-                    let _ = self.db.mark_alert_read(a.alert.id, true);
-                    self.refresh_alerts();
-                    self.refresh_dashboard();
-                    self.set_notification(
-                        "Alert marked as read".to_string(),
-                        crate::types::NotificationType::Success,
-                    );
+            AppAction::AlertOpenSelected => {
+                if !self.show_selected_alert() {
+                    return;
+                }
+                let state = &mut self.workbench_state;
+                if state.layout == crate::config::AlertLayout::Classic {
+                    state.focus_pane(AlertPane::Details);
                 } else {
-                    self.set_notification(
-                        "No alert selected".to_string(),
-                        crate::types::NotificationType::Warning,
-                    );
+                    state.set_layout(crate::config::AlertLayout::Reader);
                 }
             }
-            AppAction::AlertMarkSelectedUnread => {
-                if let Some(a) = self.alerts_list.get(self.alerts_selected) {
-                    let _ = self.db.mark_alert_read(a.alert.id, false);
-                    self.refresh_alerts();
-                    self.refresh_dashboard();
+            AppAction::AlertMarkSelectedRead | AppAction::AlertMarkSelectedUnread => {
+                let Some(id) = self.selected_alert_id() else {
+                    self.set_notification("No alert selected".into(), NotificationType::Warning);
+                    return;
+                };
+                let read = matches!(action, AppAction::AlertMarkSelectedRead);
+                if let Err(err) = self.db.mark_alert_read(id, read) {
                     self.set_notification(
-                        "Alert marked as unread".to_string(),
-                        crate::types::NotificationType::Success,
+                        format!("Read status unchanged: {err}"),
+                        NotificationType::Error,
                     );
-                } else {
-                    self.set_notification(
-                        "No alert selected".to_string(),
-                        crate::types::NotificationType::Warning,
-                    );
+                    return;
                 }
+                self.refresh_alerts();
+                self.refresh_dashboard();
+                let state = if read { "read" } else { "unread" };
+                self.set_notification(
+                    format!("Alert marked as {state}"),
+                    NotificationType::Success,
+                );
             }
             AppAction::AlertMarkVisibleRead => {
                 let _ = self.db.mark_all_alerts_read(true);
@@ -929,22 +992,7 @@ impl App {
                     );
                 }
             }
-            AppAction::KeywordTestSelected => {
-                if let Some(k) = self.keywords_list.get(self.keywords_selected) {
-                    self.keywords_test_mode = true;
-                    self.keywords_test_input = String::new();
-                    self.keywords_test_results = Vec::new();
-                    self.set_notification(
-                        format!("Testing keyword: {}", k.pattern),
-                        crate::types::NotificationType::Info,
-                    );
-                } else {
-                    self.set_notification(
-                        "No keyword selected".to_string(),
-                        crate::types::NotificationType::Warning,
-                    );
-                }
-            }
+            AppAction::KeywordTestSelected => self.open_keyword_test(),
             AppAction::DoctorRun => {
                 self.set_notification(
                     "Doctor checks not yet implemented".to_string(),
@@ -1087,6 +1135,17 @@ impl App {
         );
     }
 
+    pub(crate) fn open_keyword_test(&mut self) {
+        let Some(keyword) = self.keywords_list.get(self.keywords_selected).cloned() else {
+            self.set_notification("No keyword selected".into(), NotificationType::Warning);
+            return;
+        };
+        if self.screen != Screen::Keywords {
+            self.switch_screen(Screen::Keywords);
+        }
+        self.keyword_test = Some(crate::keyword::KeywordTest::new(keyword));
+    }
+
     fn open_keyword_add_form(&mut self) {
         if self.screen != Screen::Keywords {
             self.switch_screen(Screen::Keywords);
@@ -1102,6 +1161,12 @@ impl App {
         );
     }
 
+    pub(crate) fn focus_missing_field(&mut self, index: usize, label: &str) {
+        self.form_focus = index;
+        self.input_mode = InputMode::Typing;
+        self.set_notification(format!("{label} is required"), NotificationType::Error);
+    }
+
     /// Returns true if a data-entry form (not a test/assignment overlay) is active.
     /// Used to decide whether global shortcuts like 'q' should be suppressed.
     fn in_form(&self) -> bool {
@@ -1110,16 +1175,22 @@ impl App {
             Screen::Keywords => self.keywords_show_form,
             Screen::Tags => self.tags_show_form,
             Screen::Settings => self.settings_notif_form,
-            Screen::Alerts => self.triage_note_input_mode,
+            Screen::Alerts => self.triage_prompt.is_some(),
             _ => false,
         }
     }
 
     fn handle_esc(&mut self) {
+        if self.screen == Screen::Alerts
+            && !self.alerts_detail_view
+            && ui::alerts::events::back(self)
+        {
+            return;
+        }
         if self.filter_active {
             self.clear_current_filter();
             self.filter_active = false;
-        } else if self.feeds_detail_view {
+        } else if self.screen == Screen::Feeds && self.feeds_detail_view {
             self.feeds_detail_view = false;
         } else if self.feeds_show_form {
             self.feeds_show_form = false;
@@ -1127,23 +1198,12 @@ impl App {
             self.feeds_form_edit_id = None;
             self.input_mode = InputMode::Normal;
             self.form_focus = 0;
-        } else if self.triage_history_view {
-            self.triage_history_view = false;
-        } else if self.triage_enum_select_mode {
-            self.triage_enum_select_mode = false;
-            self.triage_enum_target = None;
-            self.triage_enum_selected = 0;
-        } else if self.triage_note_input_mode {
-            self.triage_note_input_mode = false;
-            self.triage_note_input.clear();
-            self.triage_input_target = crate::types::TriageInputTarget::default();
-            self.input_mode = InputMode::Normal;
-        } else if self.alerts_detail_view {
+        } else if self.screen == Screen::Alerts && self.alerts_detail_view {
             self.alerts_detail_view = false;
         } else if self.alerts_bulk_mode {
             self.alerts_bulk_mode = false;
             self.alerts_selected_bulk.clear();
-        } else if self.articles_reader {
+        } else if self.screen == Screen::Articles && self.articles_reader {
             self.articles_reader = false;
             self.refresh_articles();
         } else if self.keywords_show_form {
@@ -1152,8 +1212,6 @@ impl App {
             self.keywords_form_edit_id = None;
             self.input_mode = InputMode::Normal;
             self.form_focus = 0;
-        } else if self.keywords_test_mode {
-            self.keywords_test_mode = false;
         } else if self.tags_show_form {
             self.tags_show_form = false;
             self.tags_form = TagForm::default();
@@ -1215,6 +1273,14 @@ impl App {
     fn clear_current_filter(&mut self) {
         self.current_filter_mut().clear();
         self.refresh_current_filter_screen();
+    }
+
+    pub fn clear_saved_filter(&mut self) -> bool {
+        if self.current_filter_mut().is_empty() {
+            return false;
+        }
+        self.clear_current_filter();
+        true
     }
 
     fn refresh_current_filter_screen(&mut self) {
@@ -1423,14 +1489,25 @@ impl App {
     }
 
     pub fn refresh_dashboard(&mut self) {
+        self.dashboard_trend = self.db.get_alert_trend(7).unwrap_or_default();
+        self.dashboard_health_percent =
+            (self.db.get_feed_health_ratio().unwrap_or(1.0) * 100.0) as i64;
         if let Ok(stats) = self.db.get_stats() {
             self.dashboard_stats = stats;
         }
         let filter = AlertFilter {
-            limit: Some(5),
+            // Workbench shows one alert per row and scrolls on smaller terminals.
+            limit: Some(50),
             ..AlertFilter::default()
         };
         if let Ok(alerts) = self.db.list_alerts(&filter) {
+            let previous = self
+                .dashboard_recent_alerts
+                .get(self.dashboard_selected)
+                .map(|a| a.alert.id);
+            self.dashboard_selected = previous
+                .and_then(|id| alerts.iter().position(|a| a.alert.id == id))
+                .unwrap_or(0);
             self.dashboard_recent_alerts = alerts;
         }
         if let Ok(dist) = self.db.get_criticality_distribution() {
@@ -1465,10 +1542,15 @@ impl App {
                 3 => feeds.sort_by_key(|f| f.feed.last_fetch_at),
                 _ => {}
             }
-            self.feeds_list = feeds;
-        }
-        if self.feeds_selected >= self.feeds_list.len() && !self.feeds_list.is_empty() {
-            self.feeds_selected = self.feeds_list.len() - 1;
+            if replace_rows(
+                self.previewing(Screen::Feeds),
+                &mut self.feeds_list,
+                &mut self.feeds_selected,
+                feeds,
+                |row| row.feed.id,
+            ) {
+                self.selection_removed(Screen::Feeds);
+            }
         }
         self.refresh_selected_feed_attempts();
     }
@@ -1498,52 +1580,88 @@ impl App {
             limit: Some(500),
             ..AlertFilter::default()
         };
-        if let Ok(alerts) = self.db.list_alerts(&filter) {
-            self.alerts_list = alerts;
-        }
-        if self.alerts_selected >= self.alerts_list.len() && !self.alerts_list.is_empty() {
-            self.alerts_selected = self.alerts_list.len() - 1;
-        }
-        self.refresh_workbench();
+        let Ok(alerts) = self.db.list_alerts(&filter) else {
+            return;
+        };
+        let items = alerts.iter().map(AlertListItem::from).collect();
+        self.alerts_list = alerts;
+        self.workbench_state.set_alerts(items, filter);
+        self.refresh_workbench_bundle();
     }
 
-    pub fn refresh_workbench(&mut self) {
-        let prev_id = self.workbench_state.selected_alert_id();
-        let items: Vec<AlertListItem> = self.alerts_list.iter().map(AlertListItem::from).collect();
-        self.workbench_state.set_alerts(items);
-        // Preserve selection by alert ID when possible
-        if let Some(id) = prev_id {
-            if let Some(idx) = self.workbench_state.alerts.iter().position(|a| a.id == id) {
-                self.workbench_state.selected_alert_index = idx;
-            }
-        }
-        self.alerts_selected = self.workbench_state.selected_alert_index;
-        self.workbench_bundle = self
-            .workbench_state
-            .selected_alert_id()
-            .and_then(|id| self.get_alert_workbench_bundle(id));
-    }
-
-    /// Reload only the workbench bundle for the current selection,
-    /// without re-syncing the alert list. Called after selection changes.
+    /// Keep the detail view and any open dialogs bound to the selected alert.
     pub fn refresh_workbench_bundle(&mut self) {
         self.alerts_selected = self.workbench_state.selected_alert_index;
-        self.workbench_bundle = self
-            .workbench_state
-            .selected_alert_id()
-            .and_then(|id| self.get_alert_workbench_bundle(id));
+        let current = self.workbench_state.selected_alert_id();
+        if self.triage_history_alert_id != current {
+            self.triage_history_alert_id = None;
+        }
+        if matches!(self.show_confirm, Some(ConfirmDialog::DeleteAlert { id }) if Some(id) != current)
+        {
+            self.show_confirm = None;
+        }
+        if matches!(self.tags_assignment_target, Some(TagAssignmentTarget::Alert(id)) if Some(id) != current)
+        {
+            self.tags_assignment_target = None;
+            self.tags_assignment_mode = false;
+        }
+        self.workbench_bundle = current.and_then(|id| self.get_alert_workbench_bundle(id));
+        self.workbench_state.clamp_ioc_selection(
+            self.workbench_bundle
+                .as_ref()
+                .map_or(0, |b| b.indicators.len()),
+        );
+    }
+
+    /// A Workbench Dashboard row and the filtered Alerts list have independent selections.
+    fn selected_alert_id(&self) -> Option<i64> {
+        if self.screen == Screen::Dashboard
+            && self.workbench_state.layout != crate::config::AlertLayout::Classic
+        {
+            self.dashboard_recent_alerts
+                .get(self.dashboard_selected)
+                .map(|row| row.alert.id)
+        } else {
+            self.workbench_state.selected_alert_id()
+        }
+    }
+
+    /// Resolve the ID before switching screens, then locate that same alert after refresh.
+    pub(crate) fn show_selected_alert(&mut self) -> bool {
+        let Some(id) = self.selected_alert_id() else {
+            self.set_notification("No alert selected".into(), NotificationType::Warning);
+            return false;
+        };
+        if self.screen == Screen::Alerts {
+            return true;
+        }
+        let previous = self.prev_screen;
+        self.switch_screen(Screen::Alerts);
+        let Some(index) = self.alerts_list.iter().position(|a| a.alert.id == id) else {
+            self.go_back();
+            self.prev_screen = previous;
+            self.set_notification(
+                "Alert outside the current list. Check filters in Alerts (3).".into(),
+                NotificationType::Warning,
+            );
+            return false;
+        };
+        let state = &mut self.workbench_state;
+        state.select_alert_at(index);
+        state.focused_pane = AlertPane::List;
+        self.refresh_workbench_bundle();
+        true
     }
 
     /// Export the selected alert as a Markdown report.
     pub fn export_selected_alert_markdown(&mut self) {
-        let Some(alert) = self.alerts_list.get(self.alerts_selected) else {
+        let Some(alert_id) = self.selected_alert_id() else {
             self.set_notification(
                 "No alert selected".to_string(),
                 crate::types::NotificationType::Warning,
             );
             return;
         };
-        let alert_id = alert.alert.id;
         let report_service = crate::report::ReportService::new();
         let options = threatdeck_report::ReportExportOptions {
             report_type: threatdeck_report::ReportType::Alert,
@@ -1615,66 +1733,33 @@ impl App {
     // ── Shared triage actions ───────────────────────────────────────────────
     // Called from both keyboard handler (events.rs) and command palette.
 
-    /// Acknowledge the selected alert.
     pub fn triage_acknowledge(&mut self) {
-        self.triage_set_status(
-            AlertStatus::Acknowledged,
-            "Alert acknowledged",
-            NotificationType::Success,
-        );
+        self.triage_set_status(AlertStatus::Acknowledged);
     }
 
-    /// Start investigating the selected alert.
     pub fn triage_investigate(&mut self) {
-        self.triage_set_status(
-            AlertStatus::Investigating,
-            "Investigation started",
-            NotificationType::Success,
-        );
+        self.triage_set_status(AlertStatus::Investigating);
     }
 
-    /// Escalate the selected alert.
     pub fn triage_escalate(&mut self) {
-        self.triage_set_status(
-            AlertStatus::Escalated,
-            "Alert escalated",
-            NotificationType::Warning,
-        );
+        self.triage_set_status(AlertStatus::Escalated);
     }
 
-    /// Close the selected alert (requires a disposition).
     pub fn triage_close(&mut self) {
-        self.alerts_selected = self.workbench_state.selected_alert_index;
-        let Some(a) = self.alerts_list.get(self.alerts_selected) else {
-            self.set_notification("No alert selected".into(), NotificationType::Warning);
-            return;
-        };
-        if !a.alert.can_close() {
-            self.set_notification(
-                "Select disposition before closing (T)".into(),
-                NotificationType::Warning,
-            );
-            return;
-        }
-        let result = self
-            .db
-            .close_alert(a.alert.id, a.alert.disposition, None)
-            .and_then(|()| self.db.mark_alert_read(a.alert.id, true));
-        self.finish_triage_mutation(result, "Alert closed".into(), NotificationType::Success);
+        self.triage_set_status(AlertStatus::Closed);
     }
 
     /// Reopen the selected alert.
     pub fn triage_reopen(&mut self) {
-        self.alerts_selected = self.workbench_state.selected_alert_index;
-        let Some(a) = self.alerts_list.get(self.alerts_selected) else {
+        let Some(alert) = self.workbench_state.selected_alert() else {
             self.set_notification("No alert selected".into(), NotificationType::Warning);
             return;
         };
-        if a.alert.status != AlertStatus::Closed {
+        if alert.status != AlertStatus::Closed {
             self.set_notification("Alert is not closed".into(), NotificationType::Warning);
             return;
         }
-        let result = self.db.reopen_alert(a.alert.id, None);
+        let result = self.db.reopen_alert(alert.id, None);
         self.finish_triage_mutation(result, "Alert reopened".into(), NotificationType::Success);
     }
 
@@ -1683,7 +1768,13 @@ impl App {
         if self.screen != Screen::Alerts {
             self.switch_screen(Screen::Alerts);
         }
-        self.workbench_state.focused_pane = pane;
+        let state = &mut self.workbench_state;
+        if pane == AlertPane::List && state.layout == crate::config::AlertLayout::Reader {
+            state.toggle_reader();
+        } else if pane != AlertPane::List {
+            state.reveal_context();
+        }
+        state.focused_pane = pane;
     }
 
     /// Switch the context panel tab. Navigates to Alerts first if needed.
@@ -1691,22 +1782,57 @@ impl App {
         if self.screen != Screen::Alerts {
             self.switch_screen(Screen::Alerts);
         }
+        self.workbench_state.reveal_context();
         self.workbench_state.active_context_tab = tab;
         self.workbench_state.context_scroll = 0;
     }
 
-    /// Private helper: update alert status, mark read, refresh, notify.
-    fn triage_set_status(&mut self, status: AlertStatus, msg: &str, ntype: NotificationType) {
-        self.alerts_selected = self.workbench_state.selected_alert_index;
-        let Some(a) = self.alerts_list.get(self.alerts_selected) else {
+    fn triage_set_status(&mut self, status: AlertStatus) {
+        let Some(id) = self.workbench_state.selected_alert_id() else {
             self.set_notification("No alert selected".into(), NotificationType::Warning);
             return;
         };
-        let result = self
-            .db
-            .update_alert_status(a.alert.id, status, None)
-            .and_then(|()| self.db.mark_alert_read(a.alert.id, true));
-        self.finish_triage_mutation(result, msg.into(), ntype);
+        self.set_alert_status(id, status);
+    }
+
+    /// The picker, shortcuts and palette share the same lifecycle and audit events.
+    pub(crate) fn set_alert_status(&mut self, id: i64, status: AlertStatus) {
+        let (msg, kind) = match status {
+            AlertStatus::New => ("Status: New", NotificationType::Success),
+            AlertStatus::Acknowledged => ("Alert acknowledged", NotificationType::Success),
+            AlertStatus::Investigating => ("Investigation started", NotificationType::Success),
+            AlertStatus::Escalated => ("Alert escalated", NotificationType::Warning),
+            AlertStatus::Closed => ("Alert closed", NotificationType::Success),
+        };
+        let result = self.db.with_immediate_transaction(|| {
+            let alert = self
+                .db
+                .get_alert(id)?
+                .ok_or_else(|| anyhow::anyhow!("Alert no longer exists"))?;
+            if status == AlertStatus::Closed {
+                if !alert.is_open() {
+                    return Ok(Some("Alert is already closed"));
+                }
+                if !alert.can_close() {
+                    return Ok(Some("Select disposition before closing (T)"));
+                }
+                self.db.close_alert(id, alert.disposition, None)?;
+            } else {
+                // Reopening clears closure metadata and lands on Acknowledged.
+                if !alert.is_open() {
+                    self.db.reopen_alert(id, None)?;
+                }
+                if alert.is_open() || status != AlertStatus::Acknowledged {
+                    self.db.update_alert_status(id, status, None)?;
+                }
+            }
+            self.db.mark_alert_read(id, true)?;
+            Ok(None)
+        });
+        match result {
+            Ok(Some(warning)) => self.set_notification(warning.into(), NotificationType::Warning),
+            result => self.finish_triage_mutation(result.map(|_| ()), msg.into(), kind),
+        }
     }
 
     /// Refresh triage views and report the storage result honestly.
@@ -1738,10 +1864,15 @@ impl App {
             ..FeedItemFilter::default()
         };
         if let Ok(items) = self.db.list_feed_items(&filter) {
-            self.articles_list = items;
-        }
-        if self.articles_selected >= self.articles_list.len() && !self.articles_list.is_empty() {
-            self.articles_selected = self.articles_list.len() - 1;
+            if replace_rows(
+                self.previewing(Screen::Articles),
+                &mut self.articles_list,
+                &mut self.articles_selected,
+                items,
+                |row| row.item.id,
+            ) {
+                self.selection_removed(Screen::Articles);
+            }
         }
     }
 
@@ -1756,12 +1887,15 @@ impl App {
             limit: Some(500),
         };
         if let Ok(indicators) = self.db.search_indicators(&search) {
-            self.indicators_list = indicators;
-        }
-        if self.indicators_selected >= self.indicators_list.len()
-            && !self.indicators_list.is_empty()
-        {
-            self.indicators_selected = self.indicators_list.len() - 1;
+            if replace_rows(
+                self.previewing(Screen::Indicators),
+                &mut self.indicators_list,
+                &mut self.indicators_selected,
+                indicators,
+                |row| row.id,
+            ) {
+                self.selection_removed(Screen::Indicators);
+            }
         }
     }
 
@@ -1890,7 +2024,7 @@ impl App {
         if let Ok(kws) = self.db.list_keywords(false) {
             self.keyword_tags.clear();
             let query = self.keywords_filter.to_lowercase();
-            self.keywords_list = kws
+            let kws = kws
                 .into_iter()
                 .filter(|k| {
                     query.is_empty()
@@ -1904,16 +2038,22 @@ impl App {
                     self.keyword_tags.insert(k.id, tags);
                 })
                 .collect();
-        }
-        if self.keywords_selected >= self.keywords_list.len() && !self.keywords_list.is_empty() {
-            self.keywords_selected = self.keywords_list.len() - 1;
+            if replace_rows(
+                self.previewing(Screen::Keywords),
+                &mut self.keywords_list,
+                &mut self.keywords_selected,
+                kws,
+                |row| row.id,
+            ) {
+                self.selection_removed(Screen::Keywords);
+            }
         }
     }
 
     pub fn refresh_tags(&mut self) {
         if let Ok(tags) = self.db.list_tags() {
             let query = self.tags_filter.to_lowercase();
-            self.tags_list = tags
+            let tags = tags
                 .into_iter()
                 .filter(|t| {
                     query.is_empty()
@@ -1926,16 +2066,22 @@ impl App {
                 })
                 .collect();
             self.tag_usage_counts = self.db.get_tag_usage_counts().unwrap_or_default();
-        }
-        if self.tags_selected >= self.tags_list.len() && !self.tags_list.is_empty() {
-            self.tags_selected = self.tags_list.len() - 1;
+            if replace_rows(
+                self.previewing(Screen::Tags),
+                &mut self.tags_list,
+                &mut self.tags_selected,
+                tags,
+                |row| row.id,
+            ) {
+                self.selection_removed(Screen::Tags);
+            }
         }
     }
 
     pub fn refresh_logs(&mut self) {
         if let Ok(logs) = self.db.get_health_logs(self.logs_filter_feed, 500) {
             let query = self.logs_filter.to_lowercase();
-            self.logs_list = logs
+            let logs = logs
                 .into_iter()
                 .filter(|log| {
                     query.is_empty()
@@ -1954,16 +2100,22 @@ impl App {
                             .unwrap_or(false)
                 })
                 .collect();
-        }
-        if self.logs_selected >= self.logs_list.len() && !self.logs_list.is_empty() {
-            self.logs_selected = self.logs_list.len() - 1;
+            if replace_rows(
+                self.previewing(Screen::Logs),
+                &mut self.logs_list,
+                &mut self.logs_selected,
+                logs,
+                |row| row.id,
+            ) {
+                self.selection_removed(Screen::Logs);
+            }
         }
     }
 
     pub fn refresh_enrichment_queue(&mut self) {
         if let Ok(jobs) = self.db.list_enrichment_jobs(500) {
             let query = self.enrichment_queue_filter.to_lowercase();
-            self.enrichment_queue_list = jobs
+            let jobs = jobs
                 .into_iter()
                 .filter(|job| {
                     query.is_empty()
@@ -1982,11 +2134,15 @@ impl App {
                             .contains(&query)
                 })
                 .collect();
-        }
-        if self.enrichment_queue_selected >= self.enrichment_queue_list.len()
-            && !self.enrichment_queue_list.is_empty()
-        {
-            self.enrichment_queue_selected = self.enrichment_queue_list.len() - 1;
+            if replace_rows(
+                self.previewing(Screen::EnrichmentQueue),
+                &mut self.enrichment_queue_list,
+                &mut self.enrichment_queue_selected,
+                jobs,
+                |row| row.id,
+            ) {
+                self.selection_removed(Screen::EnrichmentQueue);
+            }
         }
     }
 
@@ -2204,7 +2360,24 @@ impl App {
     pub fn get_alert_workbench_bundle(&self, alert_id: i64) -> Option<AlertWorkbenchBundle> {
         let data = self.db.get_alert_report_data(alert_id).ok()??;
 
+        // The stored excerpt can predate a keyword edit or end before the match.
+        let snippet = &data.alert.content_snippet;
+        let pattern = &data.keyword_pattern;
+        let snippet_match = if data.keyword_match_type == "Regex" {
+            crate::keyword::KeywordEngine::compile_regex(pattern, data.keyword_case_sensitive)
+                .ok()
+                .and_then(|re| re.find(snippet).map(|m| m.range()))
+                .filter(|range| !range.is_empty())
+        } else {
+            crate::keyword::KeywordEngine::simple_ranges(
+                snippet,
+                pattern,
+                data.keyword_case_sensitive,
+            )
+            .next()
+        };
         let detail = AlertDetailViewModel {
+            snippet_match,
             id: data.alert.id,
             title: data.alert.title.clone().unwrap_or_default(),
             content_snippet: data.alert.content_snippet.clone(),
@@ -2361,6 +2534,49 @@ mod tests {
         assert_eq!(bundle.detail.title, "Test Alert");
         assert_eq!(bundle.detail.feed_name, "Test");
         assert!(bundle.detail.metadata_json.is_some());
+        let _ = std::fs::remove_file(&app.paths.db_file);
+    }
+
+    #[test]
+    fn bundle_highlights_the_first_original_keyword_span() {
+        let (app, feed_id, keyword_id) = setup_app("bundle_unicode");
+        let snippet = "🔥 İstanbul i";
+        let id = app
+            .db
+            .create_alert(&AlertCreate {
+                feed_id,
+                keyword_id,
+                content_snippet: snippet.into(),
+                content_hash: "highlight".into(),
+                ..AlertCreate::default()
+            })
+            .unwrap();
+        for (pattern, is_regex, case_sensitive, expected) in [
+            ("i", false, false, Some("İ")),
+            ("i", false, true, Some("i")),
+            (".", false, false, None),
+            ("İst.+l", true, true, Some("İstanbul")),
+            ("[", true, false, None),
+            ("^", true, true, None),
+        ] {
+            app.db
+                .update_keyword(
+                    keyword_id,
+                    &crate::db::KeywordUpdate {
+                        pattern: Some(pattern.into()),
+                        is_regex: Some(is_regex),
+                        case_sensitive: Some(case_sensitive),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let detail = app.get_alert_workbench_bundle(id).unwrap().detail;
+            assert_eq!(
+                detail.snippet_match.map(|range| &snippet[range]),
+                expected,
+                "{pattern}"
+            );
+        }
         let _ = std::fs::remove_file(&app.paths.db_file);
     }
 

@@ -124,15 +124,33 @@ ThreatDeck --config-paths
    - **Type**: Simple text or Regex
    - **Case Sensitive**: Whether matching is case-sensitive
    - **Criticality**: Low, Medium, High, or Critical
-4. Press `t` to test a pattern against sample input before saving
+4. Press `Ctrl+s` to save. Select the keyword and press `t` to test it against sample text. Press `Esc` to return.
+
+### Using Workbench across all tabs
+
+ThreatDeck opens in **Workbench** by default. Press `v` or `V` on any tab to switch to Classic. Press it again to return to Workbench. This changes all ten tabs for the current session and leaves your saved startup preference intact. Table and Reader apply only to Alerts.
+
+- **Dashboard** — Move through recent alerts with `j` and `k`. Press Enter to open the selected alert.
+- **Feeds, Articles, Indicators, Enrichment Queue, Keywords, Tags and Logs** — Move through the list to update the preview. Below 104 columns the preview moves underneath the list. Press Tab to expand it, use `j`/`k` or Page Up/Down to scroll, and press Esc to return. In Articles, previewing cached text leaves the article unread. Enter opens the article and requests missing full text when a URL is available.
+- **Filters and forms** — Press `/` to filter a list, Enter to keep the filter and Esc to clear it. In feed, keyword and tag editors, Tab moves between fields and `Ctrl+s` saves from any field.
+- **Settings** — Press `0` and use Tab to reach General. Press `L` (Shift+L) to cycle through startup layouts and `s` to save your choice. Existing configurations with a saved layout keep that preference.
+
+Workbench lists use one line per item. Wider panes show extra columns, including feed tags and log errors. Select a row to see its full text in the preview. Press `?` for help. The minimum terminal size is 80 columns by 24 rows.
 
 ### Viewing Alerts
 
-1. Press `3` to navigate to the **Alerts** screen
-2. Browse alerts with `j`/`k` or arrow keys
-3. Press `r` to toggle read/unread status
-4. Press `R` to mark all alerts as read
-5. Press `d` to delete an alert, `D` for bulk delete mode
+Press `3` to open **Alerts**. Use `L` to switch between Table and Workbench, or `v` to switch to Classic. The selected alert and active filters stay in place.
+
+| Layout | When to use it |
+| --- | --- |
+| Workbench (default) | Compare the queue with the selected alert's excerpt, triage and indicators. Below 104 columns or 30 rows, Enter opens Reader from the full-width queue. |
+| Classic | Use the original split panes. At small sizes, Tab shows one pane at a time. |
+| Table | Scan one alert per row with a preview underneath. Wide terminals also show feed and owner. |
+| Reader | Review one alert at a time. Use `j` and `k` to step through alerts, or Tab to scroll details and inspect indicators. |
+
+In Workbench and Table, press Enter to open Reader. Enter returns to the previous list with the current alert selected. Esc leaves a focused pane first, then returns from Reader. Press `?` for the full list of shortcuts.
+
+The **Alert layout** setting in **Settings → General** controls the startup layout across all tabs.
 
 ## Configuration
 
@@ -140,6 +158,7 @@ The configuration file is stored at `~/.config/ThreatDeck/config.toml`:
 
 ```toml
 theme = "dark"                    # dark, light, solarized, dracula, monokai
+alert_layout = "workbench"        # workbench, classic, table, reader
 alert_retention_days = 30         # Auto-delete alerts older than N days
 dashboard_refresh_secs = 30       # Dashboard data refresh interval
 tick_rate_ms = 250                # UI tick rate (lower = more responsive)
@@ -254,6 +273,7 @@ Access `.onion` threat intelligence sources via a Tor SOCKS5 proxy. Configure th
 | `8`            | Tags screen                                 |
 | `9`            | Logs screen                                 |
 | `0`            | Settings screen                             |
+| `v` / `V`      | Switch Workbench / Classic for this session |
 | `q`            | Quit application                            |
 | `?` / `F1`     | Toggle help overlay                         |
 | `Esc`          | Cancel current action / Go back             |
@@ -263,6 +283,7 @@ Access `.onion` threat intelligence sources via a Tor SOCKS5 proxy. Configure th
 | Key            | Action                                      |
 |----------------|---------------------------------------------|
 | `r`            | Refresh dashboard data                      |
+| `j` / `k`, Enter | Select and open a recent alert in Workbench |
 | `1-9,0`        | Navigate to other screens                   |
 
 ### Feeds
@@ -287,14 +308,22 @@ Access `.onion` threat intelligence sources via a Tor SOCKS5 proxy. Configure th
 |----------------|---------------------------------------------|
 | `j` / `↓`      | Move selection down                         |
 | `k` / `↑`      | Move selection up                           |
-| `r`            | Toggle read/unread status                   |
+| `L`            | Switch between Workbench and Table          |
+| `Enter`        | Open or leave Reader, focus details in Classic |
+| `Tab` / `Shift+Tab` | Change focus between alerts, details and context |
+| `[` / `]`      | Change context tab (focus Context in Classic) |
+| `Space`        | Toggle read/unread status                   |
+| `r`            | Refresh alerts                              |
+| `A` / `I` / `E`  | Acknowledge, investigate or escalate        |
+| `N` / `M`      | Add a note or assign an owner               |
+| `T` / `S` / `s`  | Set disposition, criticality or status      |
 | `R`            | Mark all alerts as read                     |
 | `d`            | Delete selected alert                       |
-| `D`            | Enter bulk delete mode                      |
+| `b`            | Enter bulk delete mode                      |
 | `t`            | Assign tags to alert                        |
 | `/`            | Filter alerts                               |
 
-**Bulk Mode (after pressing `D`):**
+**Bulk Mode (after pressing `b`)**
 
 | Key            | Action                                      |
 |----------------|---------------------------------------------|
@@ -371,6 +400,7 @@ Access `.onion` threat intelligence sources via a Tor SOCKS5 proxy. Configure th
 | Key            | Action                                      |
 |----------------|---------------------------------------------|
 | `Tab`          | Switch General/Notifications/Enrichment tabs |
+| `L` / `s`      | Cycle the startup layout for all tabs / save settings in General |
 | `i`            | Toggle IOC extraction in General tab        |
 | `j`            | Toggle raw JSON extraction in General tab   |
 | `e`            | Toggle enrichment queueing in General tab   |

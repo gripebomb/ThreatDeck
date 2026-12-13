@@ -12,6 +12,26 @@ pub enum ListMotion {
     HalfPageDown(usize),
 }
 
+/// Lists keep their cursor position (e.g. the newest log at row zero).
+/// A preview follows its record instead. Return true if that record disappeared.
+pub(crate) fn replace_rows<T>(
+    follow_record: bool,
+    rows: &mut Vec<T>,
+    selected: &mut usize,
+    updated: Vec<T>,
+    id: impl Fn(&T) -> i64,
+) -> bool {
+    let previous = if follow_record {
+        rows.get(*selected).map(&id)
+    } else {
+        None
+    };
+    let restored = previous.and_then(|old| updated.iter().position(|row| id(row) == old));
+    *selected = restored.unwrap_or_else(|| (*selected).min(updated.len().saturating_sub(1)));
+    *rows = updated;
+    previous.is_some() && restored.is_none()
+}
+
 pub fn move_selection(selected: usize, len: usize, motion: ListMotion) -> usize {
     if len == 0 {
         return 0;

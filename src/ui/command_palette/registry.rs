@@ -4,10 +4,10 @@ use crate::types::Screen;
 #[derive(Debug, Clone)]
 pub struct CommandContext {
     pub current_screen: Screen,
-    pub has_selected_feed: bool,
-    pub has_selected_alert: bool,
-    pub has_selected_keyword: bool,
-    pub has_selected_notification: bool,
+    pub selected_feed_id: Option<i64>,
+    pub selected_alert_id: Option<i64>,
+    pub selected_keyword_id: Option<i64>,
+    pub selected_notification_id: Option<i64>,
     pub discord_configured: bool,
     pub webhook_configured: bool,
     pub email_configured: bool,
@@ -17,14 +17,27 @@ pub struct CommandContext {
     pub matrix_configured: bool,
 }
 
+impl CommandContext {
+    pub(super) fn target_id(&self, availability: CommandAvailability) -> Option<i64> {
+        match availability {
+            CommandAvailability::WhenFeedSelected => self.selected_feed_id,
+            CommandAvailability::WhenAlertSelected
+            | CommandAvailability::WhenScreenAlertSelected(_) => self.selected_alert_id,
+            CommandAvailability::WhenKeywordSelected => self.selected_keyword_id,
+            CommandAvailability::WhenNotificationSelected => self.selected_notification_id,
+            _ => None,
+        }
+    }
+}
+
 impl Default for CommandContext {
     fn default() -> Self {
         Self {
             current_screen: Screen::Dashboard,
-            has_selected_feed: false,
-            has_selected_alert: false,
-            has_selected_keyword: false,
-            has_selected_notification: false,
+            selected_feed_id: None,
+            selected_alert_id: None,
+            selected_keyword_id: None,
+            selected_notification_id: None,
             discord_configured: false,
             webhook_configured: false,
             email_configured: false,
@@ -260,7 +273,7 @@ pub static ALL_COMMANDS: &[Command] = &[
         aliases: &["open alert", "view alert"],
         keywords: &["alert", "open", "view", "detail"],
         availability: CommandAvailability::WhenAlertSelected,
-        action: CommandAction::Dispatch(AppAction::AlertMarkSelectedRead),
+        action: CommandAction::Dispatch(AppAction::AlertOpenSelected),
     },
     Command {
         id: CommandId::AlertMarkSelectedRead,
@@ -684,10 +697,12 @@ pub fn available_commands(ctx: &CommandContext) -> Vec<&'static Command> {
 pub(crate) fn is_available(cmd: &Command, ctx: &CommandContext) -> bool {
     match cmd.availability {
         CommandAvailability::Always => true,
-        CommandAvailability::WhenFeedSelected => ctx.has_selected_feed,
-        CommandAvailability::WhenAlertSelected => ctx.has_selected_alert,
-        CommandAvailability::WhenKeywordSelected => ctx.has_selected_keyword,
-        CommandAvailability::WhenNotificationSelected => ctx.has_selected_notification,
+        CommandAvailability::WhenFeedSelected
+        | CommandAvailability::WhenAlertSelected
+        | CommandAvailability::WhenKeywordSelected
+        | CommandAvailability::WhenNotificationSelected => {
+            ctx.target_id(cmd.availability).is_some()
+        }
         CommandAvailability::WhenNotificationRouteConfigured(kind) => match kind {
             NotificationRouteKind::Discord => ctx.discord_configured,
             NotificationRouteKind::Webhook => ctx.webhook_configured,
@@ -699,7 +714,7 @@ pub(crate) fn is_available(cmd: &Command, ctx: &CommandContext) -> bool {
         },
         CommandAvailability::WhenScreen(screen) => ctx.current_screen == screen,
         CommandAvailability::WhenScreenAlertSelected(screen) => {
-            ctx.current_screen == screen && ctx.has_selected_alert
+            ctx.current_screen == screen && ctx.target_id(cmd.availability).is_some()
         }
     }
 }

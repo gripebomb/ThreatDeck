@@ -274,6 +274,14 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
 /// Handle keystrokes when the tag form is open.
 /// All 3 fields are text input, so Typing mode applies to all of them.
 fn handle_form_key(app: &mut App, key: KeyEvent) {
+    if key.code == KeyCode::Char('s')
+        && key
+            .modifiers
+            .contains(crossterm::event::KeyModifiers::CONTROL)
+    {
+        submit_tag_form(app);
+        return;
+    }
     match app.input_mode {
         InputMode::Normal => handle_form_normal_mode(app, key),
         InputMode::Typing => handle_form_typing_mode(app, key),
@@ -355,6 +363,9 @@ fn backspace_tag_field(app: &mut App) {
 }
 
 fn submit_tag_form(app: &mut App) {
+    if app.tags_form.name.trim().is_empty() {
+        return app.focus_missing_field(0, "Tag name");
+    }
     let create = crate::db::TagCreate {
         name: app.tags_form.name.clone(),
         color: app.tags_form.color.clone(),

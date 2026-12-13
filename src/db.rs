@@ -1318,7 +1318,11 @@ impl Db {
 
         if let Some(crit) = &filter.criticality {
             params_vec.push(Box::new(format!("{:?}", crit)));
-            conditions.push(format!("a.criticality = ?{}", params_vec.len()));
+            // Match Alert::effective_severity before applying the result limit.
+            conditions.push(format!(
+                "COALESCE(a.severity_override, a.criticality) = ?{}",
+                params_vec.len()
+            ));
         }
         if filter.unread_only {
             conditions.push("a.read = 0".to_string());
@@ -1559,7 +1563,8 @@ impl Db {
 
     pub fn get_criticality_distribution(&self) -> Result<Vec<(Criticality, i64)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT criticality, COUNT(*) FROM alerts GROUP BY criticality ORDER BY criticality",
+            "SELECT COALESCE(severity_override, criticality) AS severity, COUNT(*)
+             FROM alerts GROUP BY severity ORDER BY severity",
         )?;
         let rows = stmt.query_map([], |row| {
             let crit_str: String = row.get(0)?;
@@ -1833,7 +1838,9 @@ impl Db {
             |row| row.get(0),
         )?;
         self.conn.execute(
-            "UPDATE alerts SET status = 'Acknowledged', closed_at = NULL, closed_reason = NULL WHERE id = ?1",
+            "UPDATE alerts SET status = 'Acknowledged',
+                 acknowledged_at = COALESCE(acknowledged_at, CURRENT_TIMESTAMP),
+                 closed_at = NULL, closed_reason = NULL WHERE id = ?1",
             [alert_id],
         )?;
         self.insert_triage_event(
@@ -5330,11 +5337,19 @@ mod tests {
         assert!(alert.closed_at.is_some());
         assert_eq!(alert.closed_reason.as_deref(), Some("Verified benign"));
 
-        // Reopen
+        // Use an earlier timestamp so a same-second overwrite cannot pass.
+        let original = "2020-01-01 12:34:56";
+        db.conn
+            .execute(
+                "UPDATE alerts SET acknowledged_at = ?1 WHERE id = ?2",
+                params![original, alert_id],
+            )
+            .unwrap();
         db.reopen_alert(alert_id, Some("Re-opening for review"))
             .unwrap();
         let alert = db.get_alert(alert_id).unwrap().unwrap();
         assert_eq!(alert.status, AlertStatus::Acknowledged);
+        assert_eq!(alert.acknowledged_at, parse_ts(original));
         assert!(alert.closed_at.is_none());
 
         // Verify events
@@ -7152,7 +7167,7 @@ pub struct AlertCreate {
     pub metadata_json: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AlertFilter {
     pub text: Option<String>,
     pub criticality: Option<Criticality>,
@@ -7358,6 +7373,7 @@ pub struct AlertReportData {
     pub feed_url: String,
     pub keyword_pattern: String,
     pub keyword_match_type: String,
+    pub keyword_case_sensitive: bool,
     pub keyword_criticality: String,
     pub tags: Vec<Tag>,
     pub indicators: Vec<IndicatorRecord>,
@@ -7446,6 +7462,7 @@ impl Db {
             feed_url,
             keyword_pattern,
             keyword_match_type,
+            keyword_case_sensitive: keyword.as_ref().is_some_and(|k| k.case_sensitive),
             keyword_criticality,
             tags,
             indicators,

@@ -285,7 +285,7 @@ fn draw_reader(f: &mut Frame, app: &App, area: Rect) {
     draw_article_indicators(f, app, reader_chunks[1], article.item.id);
 }
 
-fn draw_article_indicators(f: &mut Frame, app: &App, area: Rect, content_item_id: i64) {
+pub(super) fn draw_article_indicators(f: &mut Frame, app: &App, area: Rect, content_item_id: i64) {
     let block = Block::default()
         .title("Indicators")
         .borders(Borders::ALL)

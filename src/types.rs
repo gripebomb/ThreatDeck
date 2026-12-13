@@ -998,11 +998,21 @@ pub enum TriageEnumTarget {
     Severity,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriageInputTarget {
-    #[default]
     Note,
     Owner,
+}
+
+/// A pending edit belongs to the alert that was selected when it opened.
+pub struct TriagePrompt {
+    pub alert_id: i64,
+    pub action: TriageAction,
+}
+
+pub enum TriageAction {
+    Picker(TriageEnumTarget),
+    Input(TriageInputTarget, String),
 }
 
 // ── Alert Workbench View Models ─────────────────────────────────────────────
@@ -1022,6 +1032,7 @@ pub struct AlertListItem {
 
 #[derive(Debug, Clone)]
 pub struct AlertDetailViewModel {
+    pub snippet_match: Option<std::ops::Range<usize>>,
     pub id: i64,
     pub title: String,
     pub content_snippet: String,
@@ -1093,7 +1104,7 @@ impl From<&AlertWithMeta> for AlertListItem {
         Self {
             id: item.alert.id,
             title: item.alert.title.clone().unwrap_or_default(),
-            criticality: item.alert.criticality,
+            criticality: item.alert.effective_severity(),
             status: item.alert.status,
             disposition: item.alert.disposition,
             read: item.alert.read,

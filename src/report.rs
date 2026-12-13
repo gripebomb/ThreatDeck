@@ -196,8 +196,8 @@ impl ReportService {
                 .clone()
                 .unwrap_or_else(|| format!("Alert {}", alert.id)),
             summary: None,
-            criticality: format!("{:?}", alert.criticality),
-            severity: alert.severity_override.map(|s| format!("{:?}", s)),
+            criticality: alert.effective_severity().to_string(),
+            severity: alert.severity_override.map(|s| s.to_string()),
             confidence_score: alert.confidence_score.map(|s| s as i32),
             status: format!("{:?}", alert.status),
             disposition: format!("{:?}", alert.disposition),
@@ -255,28 +255,6 @@ impl ReportService {
             }
         }
 
-        let mut criticality_counts: HashMap<String, i64> = HashMap::new();
-        let mut status_counts: HashMap<String, i64> = HashMap::new();
-
-        for alert in alerts {
-            *criticality_counts
-                .entry(format!("{:?}", alert.alert.criticality))
-                .or_insert(0) += 1;
-            *status_counts
-                .entry(format!("{:?}", alert.alert.status))
-                .or_insert(0) += 1;
-        }
-
-        let counts_by_criticality: Vec<ReportCount> = criticality_counts
-            .into_iter()
-            .map(|(label, count)| ReportCount { label, count })
-            .collect();
-
-        let counts_by_status: Vec<ReportCount> = status_counts
-            .into_iter()
-            .map(|(label, count)| ReportCount { label, count })
-            .collect();
-
         let alert_summaries: Vec<threatdeck_report::AlertReportSummary> = alerts
             .iter()
             .map(|a| threatdeck_report::AlertReportSummary {
@@ -286,7 +264,7 @@ impl ReportService {
                     .title
                     .clone()
                     .unwrap_or_else(|| format!("Alert {}", a.alert.id)),
-                criticality: format!("{:?}", a.alert.criticality),
+                criticality: a.alert.effective_severity().to_string(),
                 status: format!("{:?}", a.alert.status),
                 detected_at: a
                     .alert
@@ -296,6 +274,23 @@ impl ReportService {
                 feed_name: a.feed_name.clone(),
                 keyword_pattern: a.keyword_pattern.clone(),
             })
+            .collect();
+
+        let mut criticality_counts: HashMap<String, i64> = HashMap::new();
+        let mut status_counts: HashMap<String, i64> = HashMap::new();
+        for row in &alert_summaries {
+            *criticality_counts
+                .entry(row.criticality.clone())
+                .or_default() += 1;
+            *status_counts.entry(row.status.clone()).or_default() += 1;
+        }
+        let counts_by_criticality = criticality_counts
+            .into_iter()
+            .map(|(label, count)| ReportCount { label, count })
+            .collect();
+        let counts_by_status = status_counts
+            .into_iter()
+            .map(|(label, count)| ReportCount { label, count })
             .collect();
 
         Ok(threatdeck_report::AlertCollectionReport {
@@ -468,6 +463,42 @@ mod tests {
             msg.contains(expected_subpath),
             "expected '{expected_subpath}' in error: {msg}"
         );
+    }
+
+    #[test]
+    fn markdown_uses_effective_severity_for_filtered_counts_and_rows() {
+        let db = seeded_db();
+        let mut filter = AlertFilter {
+            text: Some("Report test alert".into()),
+            ..Default::default()
+        };
+        let id = db.list_alerts(&filter).unwrap()[0].alert.id;
+        db.update_alert_severity(id, Some(Criticality::Critical), None)
+            .unwrap();
+        filter.criticality = Some(Criticality::Critical);
+        let visible = db.list_alerts(&filter).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].alert.criticality, Criticality::High);
+
+        let service = ReportService::new();
+        let dir = temp_export_dir("effective-severity");
+        let options = ReportExportOptions::default();
+        let collection = service
+            .export_visible_alerts_report(&db, &visible, &filter, &options, &dir)
+            .unwrap();
+        let single = service
+            .export_alert_report(&db, id, &options, &dir)
+            .unwrap();
+        let markdown = std::fs::read_to_string(&collection.path).unwrap();
+        let detail = std::fs::read_to_string(&single.path).unwrap();
+        std::fs::remove_file(collection.path).unwrap();
+        std::fs::remove_file(single.path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        assert!(markdown.contains("| Critical | 1 |"), "{markdown}");
+        assert!(!markdown.contains("| High |"));
+        assert!(markdown.contains(&format!("| {id} | Report test alert | Critical | New |")));
+        assert!(detail.contains("| Criticality | Critical |"), "{detail}");
     }
 
     #[test]

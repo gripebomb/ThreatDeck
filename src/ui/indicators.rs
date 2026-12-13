@@ -294,7 +294,7 @@ fn next_type_filter(
     }
 }
 
-fn indicator_type_label(indicator_type: sentinel_ioc::IndicatorType) -> &'static str {
+pub(super) fn indicator_type_label(indicator_type: sentinel_ioc::IndicatorType) -> &'static str {
     match indicator_type {
         sentinel_ioc::IndicatorType::Ipv4 => "IPv4",
         sentinel_ioc::IndicatorType::Ipv6 => "IPv6",
@@ -327,7 +327,7 @@ pub(crate) fn enrichment_reputation_label(results: &[crate::db::EnrichmentResult
         .to_string()
 }
 
-fn occurrence_location_label(occurrence: &crate::db::IndicatorOccurrence) -> String {
+pub(super) fn occurrence_location_label(occurrence: &crate::db::IndicatorOccurrence) -> String {
     if let Some(alert_id) = occurrence.alert_id {
         format!("Alert #{alert_id}")
     } else if let Some(content_item_id) = occurrence.content_item_id {
