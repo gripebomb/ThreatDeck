@@ -13,7 +13,7 @@ use ratatui::{
 /// `focused` toggles the border accent: `theme.primary` when the pane holds
 /// focus, `theme.border` otherwise. When no bundle is loaded (nothing
 /// selected / still loading), a muted prompt is shown instead.
-pub fn draw_alert_details(f: &mut Frame, app: &App, area: Rect, focused: bool) {
+pub fn draw_alert_details(f: &mut Frame, app: &mut App, area: Rect, focused: bool) {
     let border_color = if focused {
         app.theme.primary
     } else {
@@ -31,15 +31,14 @@ pub fn draw_alert_details(f: &mut Frame, app: &App, area: Rect, focused: bool) {
         .border_style(Style::default().fg(border_color));
 
     // Empty / loading state: nothing selected yet.
-    if app.workbench_bundle.is_none() {
+    let Some(bundle) = &app.workbench_bundle else {
+        app.workbench_state.detail_scroll = 0;
         let para = Paragraph::new("Select an alert to view details.")
             .style(Style::default().fg(app.theme.muted))
             .block(block);
         f.render_widget(para, area);
         return;
-    }
-
-    let bundle = app.workbench_bundle.as_ref().unwrap();
+    };
     let d = &bundle.detail;
 
     let tags = if d.tags.is_empty() {
@@ -99,8 +98,14 @@ pub fn draw_alert_details(f: &mut Frame, app: &App, area: Rect, focused: bool) {
 
     let para = Paragraph::new(lines.join("\n"))
         .style(Style::default().fg(app.theme.fg))
-        .wrap(Wrap { trim: false })
-        .scroll((app.workbench_state.detail_scroll, 0))
-        .block(block);
-    f.render_widget(para, area);
+        .wrap(Wrap { trim: false });
+    let scroll = &mut app.workbench_state.detail_scroll;
+    if *scroll > 0 {
+        let inner = block.inner(area);
+        let max = para
+            .line_count(inner.width)
+            .saturating_sub(usize::from(inner.height));
+        *scroll = usize::from(*scroll).min(max) as u16;
+    }
+    f.render_widget(para.scroll((*scroll, 0)).block(block), area);
 }

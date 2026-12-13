@@ -853,6 +853,40 @@ mod tests {
     }
 
     #[test]
+    fn classic_details_clamp_short_and_wrapped_alerts() {
+        use KeyCode::{Char, Enter};
+        let path = temp_db_path("classic_details_scroll");
+        let mut app = setup_app_with_alerts(1, &path);
+        press(&mut app, Char('v'));
+        press(&mut app, Enter);
+        for _ in 0..40 {
+            press(&mut app, Char('j'));
+        }
+        let short = screen(&mut app, 80, 24);
+        assert!(
+            short.contains("Title: Alert #0") && short.contains("BREACH"),
+            "{short}"
+        );
+        assert_eq!(app.workbench_state.detail_scroll, 0);
+
+        let detail = &mut app.workbench_bundle.as_mut().unwrap().detail;
+        detail.content_snippet = format!("{}end-marker", "wrapped content ".repeat(80));
+        for (width, height) in [(80, 24), (120, 34)] {
+            for _ in 0..80 {
+                press(&mut app, Char('j'));
+            }
+            let bottom = screen(&mut app, width, height);
+            assert!(bottom.contains("end-marker"), "{bottom}");
+            let offset = app.workbench_state.detail_scroll;
+            assert!(offset > 0 && offset < 80);
+            press(&mut app, Char('k'));
+            assert!(!screen(&mut app, width, height).contains("end-marker"));
+            assert_eq!(app.workbench_state.detail_scroll, offset - 1);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn classic_context_scroll_reverses_immediately_at_the_bottom() {
         use KeyCode::{BackTab, Char};
         let path = temp_db_path("classic_scroll");
