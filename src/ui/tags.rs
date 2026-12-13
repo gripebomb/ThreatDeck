@@ -363,6 +363,9 @@ fn backspace_tag_field(app: &mut App) {
 }
 
 fn submit_tag_form(app: &mut App) {
+    if app.tags_form.name.trim().is_empty() {
+        return app.focus_missing_field(0, "Tag name");
+    }
     let create = crate::db::TagCreate {
         name: app.tags_form.name.clone(),
         color: app.tags_form.color.clone(),

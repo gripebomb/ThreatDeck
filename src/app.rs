@@ -1122,6 +1122,12 @@ impl App {
         );
     }
 
+    pub(crate) fn focus_missing_field(&mut self, index: usize, label: &str) {
+        self.form_focus = index;
+        self.input_mode = InputMode::Typing;
+        self.set_notification(format!("{label} is required"), NotificationType::Error);
+    }
+
     /// Returns true if a data-entry form (not a test/assignment overlay) is active.
     /// Used to decide whether global shortcuts like 'q' should be suppressed.
     fn in_form(&self) -> bool {

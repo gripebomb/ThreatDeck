@@ -699,6 +699,12 @@ fn cycle_feed_type(app: &mut App, forward: bool) {
 }
 
 fn submit_feed_form(app: &mut App) {
+    if app.feeds_form.name.trim().is_empty() {
+        return app.focus_missing_field(0, "Feed name");
+    }
+    if app.feeds_form.url.trim().is_empty() {
+        return app.focus_missing_field(1, "Feed URL");
+    }
     let create = crate::db::FeedCreate {
         name: app.feeds_form.name.clone(),
         url: app.feeds_form.url.clone(),

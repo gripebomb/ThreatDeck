@@ -506,6 +506,87 @@ fn enrichment_masks_literal_keys_in_both_layouts() {
 }
 
 #[test]
+fn feed_form_focuses_each_missing_field_before_saving() {
+    let mut app = app();
+    let save = KeyEvent::new(Char('s'), crossterm::event::KeyModifiers::CONTROL);
+    let count = app.db.list_feeds(None).unwrap().len();
+    press(&mut app, Char('2'));
+    press(&mut app, Char('a'));
+    app.handle_key(save);
+    assert!(app.feeds_show_form);
+    assert_eq!(app.form_focus, 0);
+    assert!(screen(&mut app, 80, 24).contains("Feed name is required"));
+    assert_eq!(app.db.list_feeds(None).unwrap().len(), count);
+
+    for key in [Char(' '), Tab, Tab, Tab, Tab, Tab, Tab, Enter] {
+        press(&mut app, key);
+    }
+    assert!(app.feeds_form.enabled);
+    app.handle_key(save);
+    assert_eq!(app.form_focus, 0);
+    assert_eq!(app.input_mode, InputMode::Typing);
+    press(&mut app, Backspace);
+    press(&mut app, Char('X'));
+    press(&mut app, Enter);
+    assert_eq!(app.form_focus, 1);
+    assert!(screen(&mut app, 80, 24).contains("Feed URL is required"));
+    press(&mut app, Char(' '));
+    app.handle_key(save);
+    assert_eq!(app.db.list_feeds(None).unwrap().len(), count);
+    assert_eq!(app.feeds_form.name, "X");
+    assert!(app.feeds_form.enabled);
+    press(&mut app, Backspace);
+    for c in "https://example.test/news".chars() {
+        press(&mut app, Char(c));
+    }
+    app.handle_key(save);
+    assert!(!app.feeds_show_form);
+    assert_eq!(app.db.list_feeds(None).unwrap().len(), count + 1);
+    press(&mut app, Char('e'));
+    let id = app.feeds_form_edit_id.unwrap();
+    let url = app.feeds_form.url.clone();
+    app.feeds_form.url = "  ".into();
+    app.handle_key(save);
+    assert_eq!(app.form_focus, 1);
+    assert_eq!(app.feeds_form_edit_id, Some(id));
+    assert_eq!(app.db.get_feed(id).unwrap().unwrap().url, url);
+}
+
+#[test]
+fn tag_form_rejects_untouched_and_whitespace_names_on_create_and_edit() {
+    let mut app = app();
+    let save = KeyEvent::new(Char('s'), crossterm::event::KeyModifiers::CONTROL);
+    let count = app.db.list_tags().unwrap().len();
+    press(&mut app, Char('8'));
+    press(&mut app, Char('a'));
+    app.handle_key(save);
+    assert!(app.tags_show_form);
+    assert_eq!(app.db.list_tags().unwrap().len(), count);
+    assert!(screen(&mut app, 80, 24).contains("Tag name is required"));
+    press(&mut app, Char(' '));
+    press(&mut app, Enter);
+    assert_eq!(app.db.list_tags().unwrap().len(), count);
+    press(&mut app, Backspace);
+    for c in "Review tag".chars() {
+        press(&mut app, Char(c));
+    }
+    press(&mut app, Enter);
+    assert!(!app.tags_show_form);
+    assert_eq!(app.db.list_tags().unwrap().len(), count + 1);
+
+    press(&mut app, Char('e'));
+    let id = app.tags_form_edit_id.unwrap();
+    let name = app.tags_form.name.clone();
+    app.tags_form.name = "  ".into();
+    press(&mut app, Tab);
+    app.handle_key(save);
+    assert_eq!(app.form_focus, 0);
+    assert_eq!(app.input_mode, InputMode::Typing);
+    assert_eq!(app.tags_form_edit_id, Some(id));
+    assert_eq!(app.db.get_tag(id).unwrap().unwrap().name, name);
+}
+
+#[test]
 fn keyword_form_rejects_blank_patterns_on_shortcut_and_enter() {
     use crossterm::event::KeyModifiers;
     let mut app = app();
