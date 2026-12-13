@@ -49,6 +49,8 @@ pub struct AlertFilterState {
 pub struct AlertWorkbenchState {
     pub layout: AlertLayout,
     return_layout: AlertLayout,
+    /// The list cursor is only a fallback for when the user leaves Reader.
+    pub reader_unavailable: bool,
     pub compact: bool,
     pub alerts: Vec<AlertListItem>,
     pub focused_pane: AlertPane,
@@ -68,6 +70,7 @@ impl AlertWorkbenchState {
         Self {
             layout: AlertLayout::default(),
             return_layout: AlertLayout::Workbench,
+            reader_unavailable: false,
             compact: false,
             alerts: Vec::new(),
             focused_pane: AlertPane::default(),
@@ -87,6 +90,9 @@ impl AlertWorkbenchState {
             self.return_layout = self.layout;
         }
         self.layout = layout;
+        if layout != AlertLayout::Reader {
+            self.reader_unavailable = false;
+        }
         self.focused_pane = AlertPane::List;
         self.detail_scroll = 0;
     }
@@ -110,19 +116,35 @@ impl AlertWorkbenchState {
         }
     }
 
-    /// Replace the alert list and clamp selection to valid bounds.
+    /// Preserve the alert identity even when newer records move it down the queue.
     pub fn set_alerts(&mut self, alerts: Vec<AlertListItem>) {
-        self.alerts = alerts;
-        if self.alerts.is_empty() {
-            self.selected_alert_index = 0;
-        } else if self.selected_alert_index >= self.alerts.len() {
-            self.selected_alert_index = self.alerts.len() - 1;
+        let previous = self.selected_alert_id();
+        let removed = crate::ui::list::replace_rows(
+            !self.reader_unavailable,
+            &mut self.alerts,
+            &mut self.selected_alert_index,
+            alerts,
+            |row| row.id,
+        );
+        if removed && self.layout == AlertLayout::Reader {
+            self.reader_unavailable = true;
+            self.focused_pane = AlertPane::List;
+        }
+        if self.selected_alert_id() != previous {
+            self.reset_scroll();
+            self.reset_ioc_selection();
         }
     }
 
-    /// Return the ID of the currently selected alert, if any.
+    pub fn selected_alert(&self) -> Option<&AlertListItem> {
+        if self.reader_unavailable {
+            return None;
+        }
+        self.alerts.get(self.selected_alert_index)
+    }
+
     pub fn selected_alert_id(&self) -> Option<i64> {
-        self.alerts.get(self.selected_alert_index).map(|a| a.id)
+        self.selected_alert().map(|a| a.id)
     }
 
     /// Move selection up by one. Clamps at 0. Resets detail/context scroll on change.

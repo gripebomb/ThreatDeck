@@ -32,6 +32,18 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let wide = !state.compact;
     let layout = state.layout;
     let count = state.alerts.len();
+    if state.reader_unavailable && !app.filter_active {
+        let (body, footer) = workbench::shell(f, app, "Reader", Line::raw("Alert unavailable"), "");
+        f.render_widget(
+            Paragraph::new(
+                "This alert is no longer in the queue. Press Esc to return to the list.",
+            )
+            .centered(),
+            body.inner(ratatui::layout::Margin::new(1, 2)),
+        );
+        workbench::footer(f, app, footer, &[("Esc", "Back to list")], &[]);
+        return;
+    }
     let mut filters = Vec::new();
     if app.filter_active || !app.alerts_filter.is_empty() {
         filters.push(format!(

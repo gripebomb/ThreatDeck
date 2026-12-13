@@ -174,6 +174,17 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     use KeyCode::*;
+    if app.screen == Screen::Alerts && app.workbench_state.reader_unavailable {
+        match key.code {
+            Esc | Enter => {
+                app.workbench_state.toggle_reader();
+                app.refresh_workbench_bundle();
+            }
+            Char('0'..='9' | 'q' | '?') | F(1) => return false,
+            _ => {}
+        }
+        return true;
+    }
     if matches!(key.code, Char('v' | 'V')) {
         let layout = if app.workbench_state.layout == AlertLayout::Classic {
             AlertLayout::Workbench

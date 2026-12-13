@@ -13,6 +13,7 @@ use crate::types::*;
 use crate::ui;
 use crate::ui::alerts::state::{AlertContextTab, AlertPane, AlertWorkbenchState};
 use crate::ui::command_palette::{AppAction, CommandAction, CommandId, CommandPalette, ModalKind};
+use crate::ui::list::replace_rows;
 use std::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,26 +173,6 @@ pub struct App {
     pub settings_auto_fetch_enabled: bool,
     pub settings_auto_fetch_interval: u32,
     pub command_palette: CommandPalette,
-}
-
-/// Lists keep their cursor position (e.g. the newest log at row zero).
-/// A preview follows its record instead. Return true if that record disappeared.
-fn replace_rows<T>(
-    follow_record: bool,
-    rows: &mut Vec<T>,
-    selected: &mut usize,
-    updated: Vec<T>,
-    id: impl Fn(&T) -> i64,
-) -> bool {
-    let previous = if follow_record {
-        rows.get(*selected).map(&id)
-    } else {
-        None
-    };
-    let restored = previous.and_then(|old| updated.iter().position(|row| id(row) == old));
-    *selected = restored.unwrap_or_else(|| (*selected).min(updated.len().saturating_sub(1)));
-    *rows = updated;
-    previous.is_some() && restored.is_none()
 }
 
 impl App {
@@ -1598,25 +1579,14 @@ impl App {
         if let Ok(alerts) = self.db.list_alerts(&filter) {
             self.alerts_list = alerts;
         }
-        if self.alerts_selected >= self.alerts_list.len() && !self.alerts_list.is_empty() {
-            self.alerts_selected = self.alerts_list.len() - 1;
-        }
         self.refresh_workbench();
     }
 
     pub fn refresh_workbench(&mut self) {
-        let prev_id = self.workbench_state.selected_alert_id();
-        let items: Vec<AlertListItem> = self.alerts_list.iter().map(AlertListItem::from).collect();
+        let items = self.alerts_list.iter().map(AlertListItem::from).collect();
         self.workbench_state.set_alerts(items);
-        // Preserve selection by alert ID when possible
-        if let Some(id) = prev_id {
-            if let Some(idx) = self.workbench_state.alerts.iter().position(|a| a.id == id) {
-                self.workbench_state.selected_alert_index = idx;
-            }
-        }
-        if self.workbench_state.selected_alert_id() != prev_id {
-            self.workbench_state.reset_scroll();
-            self.workbench_state.reset_ioc_selection();
+        if self.workbench_state.reader_unavailable {
+            self.triage_history_view = false;
         }
         self.refresh_workbench_bundle();
     }
@@ -1670,6 +1640,7 @@ impl App {
             return false;
         };
         let state = &mut self.workbench_state;
+        state.reader_unavailable = false;
         state.selected_alert_index = index;
         state.reset_scroll();
         state.reset_ioc_selection();
@@ -1776,16 +1747,15 @@ impl App {
 
     /// Reopen the selected alert.
     pub fn triage_reopen(&mut self) {
-        self.alerts_selected = self.workbench_state.selected_alert_index;
-        let Some(a) = self.alerts_list.get(self.alerts_selected) else {
+        let Some(alert) = self.workbench_state.selected_alert() else {
             self.set_notification("No alert selected".into(), NotificationType::Warning);
             return;
         };
-        if a.alert.status != AlertStatus::Closed {
+        if alert.status != AlertStatus::Closed {
             self.set_notification("Alert is not closed".into(), NotificationType::Warning);
             return;
         }
-        let result = self.db.reopen_alert(a.alert.id, None);
+        let result = self.db.reopen_alert(alert.id, None);
         self.finish_triage_mutation(result, "Alert reopened".into(), NotificationType::Success);
     }
 

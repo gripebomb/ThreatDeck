@@ -161,8 +161,7 @@ fn handle_bulk_key(app: &mut App, key: KeyEvent) {
 
     match key.code {
         KeyCode::Char(' ') => {
-            if let Some(a) = app.alerts_list.get(app.alerts_selected) {
-                let id = a.alert.id;
+            if let Some(id) = app.workbench_state.selected_alert_id() {
                 if app.alerts_selected_bulk.contains(&id) {
                     app.alerts_selected_bulk.remove(&id);
                 } else {
@@ -584,6 +583,9 @@ fn draw_note_input(f: &mut Frame, app: &App, target: TriageInputTarget, text: &s
 }
 
 fn draw_history(f: &mut Frame, app: &App) {
+    let Some(id) = app.workbench_state.selected_alert_id() else {
+        return;
+    };
     let area = f.area();
     let popup = ratatui::layout::Rect {
         x: area.width / 8,
@@ -599,13 +601,7 @@ fn draw_history(f: &mut Frame, app: &App) {
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
-    let Some(alert) = app.alerts_list.get(app.alerts_selected) else {
-        return;
-    };
-    let events = app
-        .db
-        .list_alert_triage_events(alert.alert.id)
-        .unwrap_or_default();
+    let events = app.db.list_alert_triage_events(id).unwrap_or_default();
     let mut lines = vec![];
     if events.is_empty() {
         lines.push("No triage events recorded.".to_string());
@@ -924,35 +920,87 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    fn insert_and_auto_refresh(app: &mut App, key: char) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.auto_fetch_rx = Some(rx);
+        let alert = &app.alerts_list[0].alert;
+        app.db
+            .create_alert(&AlertCreate {
+                feed_id: alert.feed_id,
+                keyword_id: alert.keyword_id,
+                content_hash: format!("insert-{key}"),
+                ..Default::default()
+            })
+            .unwrap();
+        tx.send(crate::auto_fetch::AutoFetchMessage::Completed {
+            feeds_attempted: 1,
+            feeds_succeeded: 1,
+            alerts_created: 1,
+            notifications_sent: 0,
+            notifications_failed: 0,
+            errors: vec![],
+        })
+        .unwrap();
+        app.on_tick();
+    }
+
+    #[test]
+    fn reader_blocks_shortcuts_when_auto_fetch_evicts_the_alert() {
+        use crate::config::AlertLayout;
+        use crate::types::AlertStatus;
+        use KeyCode::*;
+        let path = temp_db_path("reader_refresh");
+        let mut app = setup_app_with_alerts(500, &path);
+        for key in [Char('L'), Char('G'), Char('k'), Enter] {
+            press(&mut app, key);
+        }
+        let original = app.workbench_state.selected_alert_id().unwrap();
+        insert_and_auto_refresh(&mut app, '1');
+        assert_eq!(app.alerts_selected, 499);
+        assert_eq!(app.workbench_bundle.as_ref().unwrap().detail.id, original);
+
+        let replacement = app.alerts_list[498].alert.id;
+        press(&mut app, Char('H'));
+        assert!(app.triage_history_view);
+        insert_and_auto_refresh(&mut app, '2');
+        assert!(!app.triage_history_view);
+        for key in ['A', 'I', 'E', ' ', 'C', 'O', 'R', 's', 'd', 't'] {
+            press(&mut app, Char(key));
+            let alert = app.db.get_alert(replacement).unwrap().unwrap();
+            assert_eq!(alert.status, AlertStatus::New, "{key}");
+            assert!(!alert.read, "{key}");
+            assert!(app
+                .db
+                .list_alert_triage_events(replacement)
+                .unwrap()
+                .is_empty());
+            assert!(app.triage_prompt.is_none() && app.show_confirm.is_none());
+            assert!(!app.tags_assignment_mode);
+        }
+        app.refresh_alerts();
+        assert!(app.workbench_state.selected_alert_id().is_none());
+        assert!(app.workbench_bundle.is_none());
+        assert!(screen(&mut app, 80, 24).contains("Alert unavailable"));
+        press(&mut app, Esc);
+        assert_eq!(app.workbench_state.layout, AlertLayout::Table);
+        press(&mut app, Char('k'));
+        let chosen = app.workbench_state.selected_alert_id().unwrap();
+        press(&mut app, Enter);
+        press(&mut app, Char('A'));
+        assert_eq!(
+            app.db.get_alert(chosen).unwrap().unwrap().status,
+            AlertStatus::Acknowledged
+        );
+        assert!(!app.db.get_alert(replacement).unwrap().unwrap().read);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn triage_prompts_never_follow_a_replacement_alert_after_auto_fetch() {
         use crate::types::{AlertDisposition, AlertStatus};
         use KeyCode::{Char, Enter};
         let path = temp_db_path("triage_refresh");
         let mut app = setup_app_with_alerts(500, &path);
-        let (tx, rx) = std::sync::mpsc::channel();
-        app.auto_fetch_rx = Some(rx);
-        let insert = |app: &mut App, key: char| {
-            let alert = &app.alerts_list[0].alert;
-            app.db
-                .create_alert(&AlertCreate {
-                    feed_id: alert.feed_id,
-                    keyword_id: alert.keyword_id,
-                    content_hash: format!("insert-{key}"),
-                    ..Default::default()
-                })
-                .unwrap();
-            tx.send(crate::auto_fetch::AutoFetchMessage::Completed {
-                feeds_attempted: 1,
-                feeds_succeeded: 1,
-                alerts_created: 1,
-                notifications_sent: 0,
-                notifications_failed: 0,
-                errors: vec![],
-            })
-            .unwrap();
-            app.on_tick();
-        };
         for (key, submit) in [
             ('s', Char('5')),
             ('S', Char('4')),
@@ -975,7 +1023,7 @@ mod tests {
             if submit == Enter {
                 press(&mut app, Char('x'));
             }
-            insert(&mut app, key);
+            insert_and_auto_refresh(&mut app, key);
             assert_eq!(app.workbench_state.selected_alert_id(), Some(replacement));
             press(&mut app, submit);
             assert!(app.triage_prompt.is_none());
@@ -999,7 +1047,7 @@ mod tests {
         press(&mut app, Char('k'));
         let id = app.workbench_state.selected_alert_id().unwrap();
         press(&mut app, Char('s'));
-        insert(&mut app, 'a');
+        insert_and_auto_refresh(&mut app, 'a');
         assert_eq!(app.workbench_state.selected_alert_id(), Some(id));
         press(&mut app, Char('2'));
         assert_eq!(

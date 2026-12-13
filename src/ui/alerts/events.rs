@@ -77,8 +77,8 @@ pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
             return;
         }
         KeyCode::Char(' ') => {
-            if let Some(a) = app.alerts_list.get(app.alerts_selected) {
-                match app.db.mark_alert_read(a.alert.id, !a.alert.read) {
+            if let Some(alert) = app.workbench_state.selected_alert() {
+                match app.db.mark_alert_read(alert.id, !alert.read) {
                     Ok(()) => {
                         app.refresh_alerts();
                         app.refresh_dashboard();
@@ -158,9 +158,8 @@ pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
                 .modifiers
                 .contains(crossterm::event::KeyModifiers::CONTROL) =>
         {
-            if let Some(a) = app.alerts_list.get(app.alerts_selected) {
-                app.show_confirm =
-                    Some(crate::types::ConfirmDialog::DeleteAlert { id: a.alert.id });
+            if let Some(id) = app.workbench_state.selected_alert_id() {
+                app.show_confirm = Some(crate::types::ConfirmDialog::DeleteAlert { id });
             }
             return;
         }
@@ -174,10 +173,9 @@ pub fn handle_workbench_key(app: &mut App, key: KeyEvent) {
             return;
         }
         KeyCode::Char('t') => {
-            if let Some(a) = app.alerts_list.get(app.alerts_selected) {
+            if let Some(id) = app.workbench_state.selected_alert_id() {
                 app.tags_assignment_mode = true;
-                app.tags_assignment_target =
-                    Some(crate::types::TagAssignmentTarget::Alert(a.alert.id));
+                app.tags_assignment_target = Some(crate::types::TagAssignmentTarget::Alert(id));
                 app.refresh_tags();
             }
             return;
