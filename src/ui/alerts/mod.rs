@@ -1076,6 +1076,41 @@ mod tests {
     }
 
     #[test]
+    fn empty_reader_returns_to_the_filtered_list_before_clearing_it() {
+        use crate::config::AlertLayout;
+        use KeyCode::*;
+        let path = temp_db_path("empty_reader");
+        let mut app = setup_app_with_alerts(3, &path);
+        for (layout, digit) in [(AlertLayout::Table, '0'), (AlertLayout::Workbench, '1')] {
+            for key in [Char('L'), Char('/'), Char('#'), Char(digit), Enter] {
+                press(&mut app, key);
+            }
+            assert_eq!(app.workbench_state.layout, layout);
+            assert_eq!(app.alerts_list.len(), 1);
+            press(&mut app, Enter);
+            if layout == AlertLayout::Workbench {
+                press(&mut app, Tab);
+            }
+            press(&mut app, Char('d'));
+            press(&mut app, Char('y'));
+            assert!(app.alerts_list.is_empty());
+            assert_eq!(app.workbench_state.layout, AlertLayout::Reader);
+            let empty = screen(&mut app, 80, 24);
+            press(&mut app, Esc);
+            assert_eq!(app.workbench_state.layout, layout);
+            assert_eq!(app.alerts_filter, format!("#{digit}"));
+            assert!(app.workbench_bundle.is_none());
+            assert!(empty.contains("Esc to return to the list"));
+            assert!(screen(&mut app, 80, 24).contains("Esc to clear filters"));
+            press(&mut app, Esc);
+            assert!(app.alerts_filter.is_empty());
+            assert_eq!(app.workbench_state.layout, layout);
+            assert!(!app.alerts_list.is_empty());
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn reader_triage_modals_and_filter_recovery() {
         use KeyCode::*;
         let path = temp_db_path("reader_triage");

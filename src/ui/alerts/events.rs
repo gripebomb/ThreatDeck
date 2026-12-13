@@ -20,10 +20,12 @@ use crossterm::event::{KeyCode, KeyEvent};
 /// Consume Esc within Alerts before the application returns to the previous screen.
 pub fn back(app: &mut App) -> bool {
     let state = &mut app.workbench_state;
-    if state.focused_pane != AlertPane::List {
-        state.focus_pane(AlertPane::List);
-    } else if state.layout == AlertLayout::Reader && !state.alerts.is_empty() {
+    if state.layout == AlertLayout::Reader
+        && (state.alerts.is_empty() || state.focused_pane == AlertPane::List)
+    {
         state.toggle_reader();
+    } else if state.focused_pane != AlertPane::List {
+        state.focus_pane(AlertPane::List);
     } else if !app.alerts_filter.is_empty()
         || app.alerts_filter_criticality.is_some()
         || app.alerts_filter_status.is_some()

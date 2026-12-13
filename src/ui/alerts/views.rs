@@ -86,6 +86,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if count == 0 {
         let hint = if app.filter_active {
             "No matches. Edit the filter or press Esc to clear it."
+        } else if layout == AlertLayout::Reader {
+            "No matches. Press Esc to return to the list."
         } else if !app.alerts_filter.is_empty()
             || app.alerts_filter_criticality.is_some()
             || app.alerts_filter_disposition.is_some()
