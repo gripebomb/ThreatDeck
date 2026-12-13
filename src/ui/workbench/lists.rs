@@ -521,6 +521,21 @@ fn actions(screen: Screen) -> &'static [Hint] {
 }
 
 pub(super) fn draw(f: &mut Frame, app: &mut App) {
+    if app.preview.mode == PreviewMode::Unavailable {
+        let (area, foot) = shell(
+            f,
+            app,
+            &app.screen.to_string(),
+            Line::raw("Preview unavailable"),
+            "",
+        );
+        f.render_widget(
+            Paragraph::new("This item is no longer in the list. Press Esc to return.").centered(),
+            area.inner(ratatui::layout::Margin::new(1, 2)),
+        );
+        footer(f, app, foot, &[("Esc", "Back to list")], &[]);
+        return;
+    }
     let (idx, count) = position(app);
     let (status, filter) = summary(app);
     let filtering = app.filter_active || !filter.is_empty();
@@ -550,7 +565,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             &[("Enter", "Keep filter"), ("Esc", "Clear")],
             &[],
         );
-    } else if reading || app.preview.expanded {
+    } else if reading || app.preview.is_expanded() {
         footer(
             f,
             app,
@@ -604,7 +619,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         reader(f, app, area);
         return;
     }
-    let preview = if app.preview.expanded {
+    let preview = if app.preview.is_expanded() {
         area
     } else {
         let [list, preview] = list_split(area);

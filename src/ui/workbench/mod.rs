@@ -30,8 +30,27 @@ use ratatui::{
 
 #[derive(Default)]
 pub struct Preview {
-    expanded: bool,
+    mode: PreviewMode,
     scroll: u16,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum PreviewMode {
+    #[default]
+    List,
+    Expanded,
+    Unavailable,
+}
+
+impl Preview {
+    pub(crate) fn is_expanded(&self) -> bool {
+        self.mode == PreviewMode::Expanded
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.scroll = 0;
+        self.mode = PreviewMode::Unavailable;
+    }
 }
 
 pub(super) fn accent(app: &App) -> Color {
@@ -183,17 +202,30 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         }
         return true;
     }
+    // Never forward a shortcut meant for a vanished preview to its replacement.
+    if app.preview.mode == PreviewMode::Unavailable {
+        match key.code {
+            Esc | Tab | BackTab => app.preview = Preview::default(),
+            Char('0'..='9' | 'q' | '?') | F(1) => return false,
+            _ => {}
+        }
+        return true;
+    }
     if app.screen == Screen::Articles && app.articles_reader {
         return matches!(key.code, Char('/') | Tab | BackTab);
     }
     if matches!(key.code, Tab | BackTab) || (key.code == Enter && app.screen == Screen::Feeds) {
         if lists::position(app).1 > 0 {
-            app.preview.expanded = !app.preview.expanded;
+            app.preview.mode = if app.preview.is_expanded() {
+                PreviewMode::List
+            } else {
+                PreviewMode::Expanded
+            };
             app.preview.scroll = 0;
         }
         return true;
     }
-    if app.preview.expanded {
+    if app.preview.is_expanded() {
         match key.code {
             Esc => app.preview = Preview::default(),
             Down | Char('j') => app.preview.scroll = app.preview.scroll.saturating_add(1),
@@ -262,7 +294,9 @@ fn panel(f: &mut Frame, area: Rect, app: &App, lines: Vec<Line<'static>>, scroll
     if max > 0 {
         let hint = if app.screen == Screen::Settings {
             "PgUp/PgDn"
-        } else if app.preview.expanded || (app.screen == Screen::Articles && app.articles_reader) {
+        } else if app.preview.is_expanded()
+            || (app.screen == Screen::Articles && app.articles_reader)
+        {
             "j/k Scroll"
         } else {
             "Tab Expand"

@@ -406,11 +406,11 @@ fn preview_filter_and_editor_own_their_keys() {
     press(&mut app, Char('2'));
     press(&mut app, Char('j'));
     press(&mut app, Tab);
-    assert!(app.preview.expanded);
+    assert!(app.preview.is_expanded());
     press(&mut app, Char('j'));
     assert_eq!(app.feeds_selected, 1);
     press(&mut app, Esc);
-    assert!(!app.preview.expanded);
+    assert!(app.preview.mode == PreviewMode::List);
     for k in [Char('/'), Char('v'), Char('1'), Enter] {
         press(&mut app, k);
     }
@@ -472,7 +472,7 @@ fn populated_indicator_job_and_log_previews_show_local_details() {
     );
     press(&mut app, Tab);
     press(&mut app, Char('6'));
-    assert!(!app.preview.expanded);
+    assert!(app.preview.mode == PreviewMode::List);
     let view = screen(&mut app, 120, 34);
     assert!(
         view.contains("example.invalid")
@@ -743,6 +743,192 @@ fn keyword_test_uses_selected_rule_without_changing_it() {
     assert!(!app.keywords_list[0].enabled);
     assert_eq!(app.screen, Screen::Keywords);
     assert_eq!(app.workbench_state.layout, AlertLayout::Workbench);
+}
+
+#[test]
+fn expanded_article_and_reader_keep_their_content_and_scroll_on_refresh() {
+    let mut app = app();
+    let insert = |app: &App, title: &str| {
+        app.db
+            .upsert_feed_item(&NewFeedItem {
+                feed_id: app.feeds_list[0].feed.id,
+                title: title.into(),
+                url: None,
+                author: None,
+                summary: None,
+                content: Some(format!("{title} body ").repeat(90)),
+                published_at: None,
+                content_hash: title.into(),
+                metadata_json: None,
+            })
+            .unwrap()
+    };
+    let original = insert(&app, "Original");
+    press(&mut app, Char('4'));
+    press(&mut app, Tab);
+    press(&mut app, Char('j'));
+    insert(&app, "Newer");
+    auto_refresh(&mut app);
+    assert_eq!(app.articles_list[app.articles_selected].item.id, original);
+    assert!(screen(&mut app, 80, 24).contains("Original body"));
+    assert_eq!(app.preview.scroll, 1);
+    press(&mut app, Enter);
+    press(&mut app, Char('j'));
+    insert(&app, "Newest");
+    auto_refresh(&mut app);
+    assert!(screen(&mut app, 80, 24).contains("Original body"));
+    assert_eq!(app.articles_scroll, 1);
+    assert!(app.db.get_feed_item(original).unwrap().unwrap().item.read);
+    press(&mut app, Esc);
+
+    press(&mut app, Char('u'));
+    press(&mut app, Tab);
+    let missing = app.articles_list[app.articles_selected].item.id;
+    app.db.mark_feed_item_read(missing, true).unwrap();
+    auto_refresh(&mut app);
+    assert!(screen(&mut app, 80, 24).contains("Preview unavailable"));
+    assert_eq!(app.articles_list.len(), 1);
+    press(&mut app, Enter);
+    assert!(!app.articles_reader);
+    assert_eq!(app.preview.scroll, 0);
+    let remaining = app.articles_list[0].item.id;
+    assert!(!app.db.get_feed_item(remaining).unwrap().unwrap().item.read);
+    press(&mut app, Esc);
+    press(&mut app, Enter);
+    assert!(app.articles_reader);
+    auto_refresh(&mut app);
+    assert!(!app.articles_reader);
+    assert!(screen(&mut app, 80, 24).contains("Preview unavailable"));
+}
+
+#[test]
+fn expanded_feed_toggle_tracks_sort_changes_and_cancels_if_removed() {
+    let mut app = app();
+    app.feeds_sort = 1;
+    press(&mut app, Char('2'));
+    press(&mut app, Char('g'));
+    press(&mut app, Char('g'));
+    let original = app.feeds_list[0].feed.id;
+    let enabled = app.feeds_list[0].feed.enabled;
+    press(&mut app, Tab);
+    let inserted = app
+        .db
+        .create_feed(&crate::db::FeedCreate {
+            name: "! First feed".into(),
+            url: "https://example.test/first".into(),
+            enabled: false,
+            ..Default::default()
+        })
+        .unwrap();
+    auto_refresh(&mut app);
+    assert_eq!(app.feeds_list[0].feed.id, inserted);
+    assert_eq!(app.feeds_list[app.feeds_selected].feed.id, original);
+    press(&mut app, Char(' '));
+    assert_eq!(
+        app.db.get_feed(original).unwrap().unwrap().enabled,
+        !enabled
+    );
+    assert!(!app.db.get_feed(inserted).unwrap().unwrap().enabled);
+
+    press(&mut app, Char('g'));
+    press(&mut app, Char('g'));
+    press(&mut app, Enter);
+    app.db.delete_feed(inserted).unwrap();
+    auto_refresh(&mut app);
+    assert!(screen(&mut app, 80, 24).contains("Preview unavailable"));
+    press(&mut app, Char(' '));
+    assert_eq!(
+        app.db.get_feed(original).unwrap().unwrap().enabled,
+        !enabled
+    );
+    press(&mut app, Esc);
+    assert!(app.preview.mode == PreviewMode::List);
+    press(&mut app, Char(' '));
+    assert_eq!(app.db.get_feed(original).unwrap().unwrap().enabled, enabled);
+}
+
+#[test]
+fn expanded_indicator_enriches_only_the_original_after_refresh() {
+    let mut app = app();
+    app.config.enrichment.enabled = true;
+    let insert = |app: &App, value: &str| {
+        app.db
+            .upsert_indicator(&sentinel_ioc::ExtractedIndicator {
+                indicator_type: sentinel_ioc::IndicatorType::Cve,
+                value: value.into(),
+                normalized_value: value.into(),
+                source_field: "body".into(),
+                start_offset: 0,
+                end_offset: value.len(),
+                surrounding_text: value.into(),
+                confidence_hint: None,
+            })
+            .unwrap()
+    };
+    let original = insert(&app, "CVE-2025-1111");
+    press(&mut app, Char('5'));
+    press(&mut app, Tab);
+    let newer = insert(&app, "CVE-2025-2222");
+    auto_refresh(&mut app);
+    assert_eq!(app.indicators_list[0].id, newer);
+    press(&mut app, Char('e'));
+    let jobs = app.db.list_enrichment_jobs(10).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].indicator_id, original);
+    press(&mut app, Tab);
+    app.indicators_filter = "2222".into();
+    auto_refresh(&mut app);
+    press(&mut app, Char('e'));
+    assert_eq!(app.db.list_enrichment_jobs(10).unwrap().len(), 1);
+
+    press(&mut app, Char('6'));
+    press(&mut app, Tab);
+    app.db
+        .queue_enrichment_job(newer, jobs[0].provider_id, jobs[0].priority - 1)
+        .unwrap();
+    app.refresh_enrichment_queue();
+    assert_eq!(app.enrichment_queue_selected, 1);
+    assert_eq!(app.enrichment_queue_list[1].id, jobs[0].id);
+}
+
+#[test]
+fn expanded_keyword_tag_and_log_follow_the_selected_record() {
+    let mut app = app();
+    press(&mut app, Char('7'));
+    press(&mut app, Char('j'));
+    let keyword = app.keywords_list[1].id;
+    press(&mut app, Tab);
+    app.keywords_filter = app.keywords_list[1].pattern.clone();
+    app.refresh_keywords();
+    assert_eq!(app.keywords_list[app.keywords_selected].id, keyword);
+    assert!(app.preview.is_expanded());
+
+    press(&mut app, Char('8'));
+    let tag = app.tags_list[0].id;
+    press(&mut app, Tab);
+    app.db
+        .create_tag(&crate::db::TagCreate {
+            name: "! First tag".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    app.refresh_tags();
+    assert_eq!(app.tags_selected, 1);
+    assert_eq!(app.tags_list[1].id, tag);
+
+    press(&mut app, Char('9'));
+    let log = app.logs_list[0].id;
+    press(&mut app, Tab);
+    app.db
+        .add_health_log(
+            app.feeds_list[0].feed.id,
+            crate::types::FeedStatus::Healthy,
+            None,
+        )
+        .unwrap();
+    auto_refresh(&mut app);
+    assert_eq!(app.logs_list[app.logs_selected].id, log);
+    assert!(app.preview.is_expanded());
 }
 
 #[test]

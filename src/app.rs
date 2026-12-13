@@ -174,7 +174,42 @@ pub struct App {
     pub command_palette: CommandPalette,
 }
 
+/// Lists keep their cursor position (e.g. the newest log at row zero).
+/// A preview follows its record instead. Return true if that record disappeared.
+fn replace_rows<T>(
+    follow_record: bool,
+    rows: &mut Vec<T>,
+    selected: &mut usize,
+    updated: Vec<T>,
+    id: impl Fn(&T) -> i64,
+) -> bool {
+    let previous = if follow_record {
+        rows.get(*selected).map(&id)
+    } else {
+        None
+    };
+    let restored = previous.and_then(|old| updated.iter().position(|row| id(row) == old));
+    *selected = restored.unwrap_or_else(|| (*selected).min(updated.len().saturating_sub(1)));
+    *rows = updated;
+    previous.is_some() && restored.is_none()
+}
+
 impl App {
+    fn previewing(&self, screen: Screen) -> bool {
+        (self.screen == screen && self.preview.is_expanded())
+            || (screen == Screen::Articles && self.articles_reader)
+    }
+
+    fn selection_removed(&mut self, screen: Screen) {
+        if screen == Screen::Articles {
+            self.articles_reader = false;
+            self.articles_scroll = 0;
+        }
+        if self.screen == screen {
+            self.preview.invalidate();
+        }
+    }
+
     pub fn new(db: Db, config: AppConfig, paths: Paths) -> Self {
         let theme = get_runtime_theme(&config.theme);
         let (notify_worker_tx, notify_worker_rx) = mpsc::channel();
@@ -1522,10 +1557,15 @@ impl App {
                 3 => feeds.sort_by_key(|f| f.feed.last_fetch_at),
                 _ => {}
             }
-            self.feeds_list = feeds;
-        }
-        if self.feeds_selected >= self.feeds_list.len() && !self.feeds_list.is_empty() {
-            self.feeds_selected = self.feeds_list.len() - 1;
+            if replace_rows(
+                self.previewing(Screen::Feeds),
+                &mut self.feeds_list,
+                &mut self.feeds_selected,
+                feeds,
+                |row| row.feed.id,
+            ) {
+                self.selection_removed(Screen::Feeds);
+            }
         }
         self.refresh_selected_feed_attempts();
     }
@@ -1850,10 +1890,15 @@ impl App {
             ..FeedItemFilter::default()
         };
         if let Ok(items) = self.db.list_feed_items(&filter) {
-            self.articles_list = items;
-        }
-        if self.articles_selected >= self.articles_list.len() && !self.articles_list.is_empty() {
-            self.articles_selected = self.articles_list.len() - 1;
+            if replace_rows(
+                self.previewing(Screen::Articles),
+                &mut self.articles_list,
+                &mut self.articles_selected,
+                items,
+                |row| row.item.id,
+            ) {
+                self.selection_removed(Screen::Articles);
+            }
         }
     }
 
@@ -1868,12 +1913,15 @@ impl App {
             limit: Some(500),
         };
         if let Ok(indicators) = self.db.search_indicators(&search) {
-            self.indicators_list = indicators;
-        }
-        if self.indicators_selected >= self.indicators_list.len()
-            && !self.indicators_list.is_empty()
-        {
-            self.indicators_selected = self.indicators_list.len() - 1;
+            if replace_rows(
+                self.previewing(Screen::Indicators),
+                &mut self.indicators_list,
+                &mut self.indicators_selected,
+                indicators,
+                |row| row.id,
+            ) {
+                self.selection_removed(Screen::Indicators);
+            }
         }
     }
 
@@ -2002,7 +2050,7 @@ impl App {
         if let Ok(kws) = self.db.list_keywords(false) {
             self.keyword_tags.clear();
             let query = self.keywords_filter.to_lowercase();
-            self.keywords_list = kws
+            let kws = kws
                 .into_iter()
                 .filter(|k| {
                     query.is_empty()
@@ -2016,16 +2064,22 @@ impl App {
                     self.keyword_tags.insert(k.id, tags);
                 })
                 .collect();
-        }
-        if self.keywords_selected >= self.keywords_list.len() && !self.keywords_list.is_empty() {
-            self.keywords_selected = self.keywords_list.len() - 1;
+            if replace_rows(
+                self.previewing(Screen::Keywords),
+                &mut self.keywords_list,
+                &mut self.keywords_selected,
+                kws,
+                |row| row.id,
+            ) {
+                self.selection_removed(Screen::Keywords);
+            }
         }
     }
 
     pub fn refresh_tags(&mut self) {
         if let Ok(tags) = self.db.list_tags() {
             let query = self.tags_filter.to_lowercase();
-            self.tags_list = tags
+            let tags = tags
                 .into_iter()
                 .filter(|t| {
                     query.is_empty()
@@ -2038,16 +2092,22 @@ impl App {
                 })
                 .collect();
             self.tag_usage_counts = self.db.get_tag_usage_counts().unwrap_or_default();
-        }
-        if self.tags_selected >= self.tags_list.len() && !self.tags_list.is_empty() {
-            self.tags_selected = self.tags_list.len() - 1;
+            if replace_rows(
+                self.previewing(Screen::Tags),
+                &mut self.tags_list,
+                &mut self.tags_selected,
+                tags,
+                |row| row.id,
+            ) {
+                self.selection_removed(Screen::Tags);
+            }
         }
     }
 
     pub fn refresh_logs(&mut self) {
         if let Ok(logs) = self.db.get_health_logs(self.logs_filter_feed, 500) {
             let query = self.logs_filter.to_lowercase();
-            self.logs_list = logs
+            let logs = logs
                 .into_iter()
                 .filter(|log| {
                     query.is_empty()
@@ -2066,16 +2126,22 @@ impl App {
                             .unwrap_or(false)
                 })
                 .collect();
-        }
-        if self.logs_selected >= self.logs_list.len() && !self.logs_list.is_empty() {
-            self.logs_selected = self.logs_list.len() - 1;
+            if replace_rows(
+                self.previewing(Screen::Logs),
+                &mut self.logs_list,
+                &mut self.logs_selected,
+                logs,
+                |row| row.id,
+            ) {
+                self.selection_removed(Screen::Logs);
+            }
         }
     }
 
     pub fn refresh_enrichment_queue(&mut self) {
         if let Ok(jobs) = self.db.list_enrichment_jobs(500) {
             let query = self.enrichment_queue_filter.to_lowercase();
-            self.enrichment_queue_list = jobs
+            let jobs = jobs
                 .into_iter()
                 .filter(|job| {
                     query.is_empty()
@@ -2094,11 +2160,15 @@ impl App {
                             .contains(&query)
                 })
                 .collect();
-        }
-        if self.enrichment_queue_selected >= self.enrichment_queue_list.len()
-            && !self.enrichment_queue_list.is_empty()
-        {
-            self.enrichment_queue_selected = self.enrichment_queue_list.len() - 1;
+            if replace_rows(
+                self.previewing(Screen::EnrichmentQueue),
+                &mut self.enrichment_queue_list,
+                &mut self.enrichment_queue_selected,
+                jobs,
+                |row| row.id,
+            ) {
+                self.selection_removed(Screen::EnrichmentQueue);
+            }
         }
     }
 
