@@ -63,7 +63,7 @@ fn contextual_commands_filtered_correctly() {
     }
 
     let ctx_with_feed = CommandContext {
-        has_selected_feed: true,
+        selected_feed_id: Some(1),
         ..Default::default()
     };
     let available_with_feed = registry::available_commands(&ctx_with_feed);
@@ -86,7 +86,7 @@ fn matcher_hides_selection_commands_without_selection() {
 #[test]
 fn workbench_commands_require_alerts_screen() {
     let context = CommandContext {
-        has_selected_alert: true,
+        selected_alert_id: Some(1),
         ..CommandContext::default()
     };
     let focus = matcher::match_commands("alert focus details", &context);

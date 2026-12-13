@@ -587,7 +587,18 @@ impl App {
                 if let Some(cmd) = self.command_palette.state.selected_command() {
                     let cmd_id = cmd.id;
                     let action = cmd.action;
+                    let valid = self
+                        .command_palette
+                        .state
+                        .can_execute(cmd, &self.command_context());
                     self.command_palette.state.close();
+                    if !valid {
+                        self.set_notification(
+                            "Selection changed. Command canceled.".into(),
+                            NotificationType::Warning,
+                        );
+                        return;
+                    }
                     self.execute_command(cmd_id, action);
                 }
             }
@@ -624,13 +635,19 @@ impl App {
         };
         ui::command_palette::registry::CommandContext {
             current_screen: self.screen,
-            has_selected_feed: self.feeds_list.get(self.feeds_selected).is_some(),
-            has_selected_alert: self.selected_alert_id().is_some(),
-            has_selected_keyword: self.keywords_list.get(self.keywords_selected).is_some(),
-            has_selected_notification: self
+            selected_feed_id: self
+                .feeds_list
+                .get(self.feeds_selected)
+                .map(|row| row.feed.id),
+            selected_alert_id: self.selected_alert_id(),
+            selected_keyword_id: self
+                .keywords_list
+                .get(self.keywords_selected)
+                .map(|row| row.id),
+            selected_notification_id: self
                 .settings_notifications
                 .get(self.settings_notif_selected)
-                .is_some(),
+                .map(|row| row.id),
             discord_configured: has_channel(NotificationChannel::Discord),
             webhook_configured: has_channel(NotificationChannel::Webhook),
             email_configured: has_channel(NotificationChannel::Email),

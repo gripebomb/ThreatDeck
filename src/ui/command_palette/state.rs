@@ -117,6 +117,13 @@ impl CommandPaletteState {
         self.results.get(self.selected_index).map(|m| &m.command)
     }
 
+    /// A refresh may move the highlighted row or replace it while the user types.
+    pub fn can_execute(&self, command: &Command, current: &CommandContext) -> bool {
+        super::registry::is_available(command, current)
+            && self.context.target_id(command.availability)
+                == current.target_id(command.availability)
+    }
+
     fn refresh_results(&mut self) {
         self.results = super::matcher::match_commands(&self.input, &self.context);
     }

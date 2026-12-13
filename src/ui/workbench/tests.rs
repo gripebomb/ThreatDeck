@@ -209,6 +209,11 @@ fn dashboard_palette_uses_the_highlighted_alert_for_read_export_and_open() {
 }
 
 fn command(app: &mut App, name: &str) {
+    prepare_command(app, name);
+    press(app, Enter);
+}
+
+fn prepare_command(app: &mut App, name: &str) {
     press(app, Char(':'));
     for c in name.chars() {
         press(app, Char(c));
@@ -221,7 +226,80 @@ fn command(app: &mut App, name: &str) {
             .canonical,
         name
     );
-    press(app, Enter);
+}
+
+fn auto_refresh(app: &mut App) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.auto_fetch_rx = Some(rx);
+    tx.send(crate::auto_fetch::AutoFetchMessage::Completed {
+        feeds_attempted: 1,
+        feeds_succeeded: 1,
+        alerts_created: 1,
+        notifications_sent: 0,
+        notifications_failed: 0,
+        errors: vec![],
+    })
+    .unwrap();
+    app.on_tick();
+}
+
+#[test]
+fn dashboard_palette_cancels_evicted_targets_and_follows_reordered_alerts() {
+    let mut app = app();
+    let insert = |app: &App, n: usize| {
+        app.db
+            .create_alert(&crate::db::AlertCreate {
+                feed_id: app.feeds_list[0].feed.id,
+                keyword_id: app.keywords_list[0].id,
+                content_hash: format!("dashboard-{n}"),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    for n in 0..50 {
+        insert(&app, n);
+    }
+    app.refresh_dashboard();
+    app.paths.data_dir = std::env::temp_dir().join(format!(
+        "td-canceled-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    for (n, name) in [
+        "alert mark read",
+        "alert mark unread",
+        "alert open selected",
+        "alert export selected markdown",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        press(&mut app, Char('G'));
+        let original = app.dashboard_recent_alerts[49].alert.id;
+        prepare_command(&mut app, name);
+        let replacement = insert(&app, 50 + n);
+        let read = name == "alert mark unread";
+        app.db.mark_alert_read(replacement, read).unwrap();
+        auto_refresh(&mut app);
+        assert_eq!(
+            app.dashboard_recent_alerts[app.dashboard_selected].alert.id,
+            replacement
+        );
+        press(&mut app, Enter);
+        assert!(!app.command_palette.state.is_open);
+        assert_eq!(app.screen, Screen::Dashboard);
+        assert_eq!(app.db.get_alert(replacement).unwrap().unwrap().read, read);
+        assert!(!app.db.get_alert(original).unwrap().unwrap().read);
+        assert!(!app.paths.data_dir.exists());
+        assert!(app.notification.as_ref().unwrap().0.contains("canceled"));
+    }
+    let id = app.dashboard_recent_alerts[0].alert.id;
+    prepare_command(&mut app, "alert mark read");
+    let newer = insert(&app, 54);
+    auto_refresh(&mut app);
+    press(&mut app, Enter);
+    assert!(app.db.get_alert(id).unwrap().unwrap().read);
+    assert!(!app.db.get_alert(newer).unwrap().unwrap().read);
 }
 
 #[test]
